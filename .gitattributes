@@ -1,0 +1,14 @@
+# 行尾约定（与 MS-Launchpad 工程规范一致）：
+# 文本一律以 LF 入库、LF 检出，不依赖各台电脑的 core.autocrlf。
+# 必须放最前面：gitattributes 后写的规则覆盖先写的，下面的例外才能盖过它。
+* text=auto eol=lf
+
+# Windows 批处理与 PowerShell 脚本保持 CRLF。
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# 二进制文件，绝不当文本处理。
+*.png binary
+*.ico binary
+*.zip binary

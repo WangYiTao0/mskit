@@ -1,0 +1,57 @@
+# 推 v<版本号> tag → 版本闸门 → ruff + pytest → 构建 wheel → 发到本仓 Release。
+#
+# 本仓是公开纯 Python 库：
+#   - 用自带 GITHUB_TOKEN 发布到本仓 Releases，零 PAT、零 secret；
+#   - 版本闸门在装任何依赖之前跑，tag 与 pyproject.toml 不一致当场 fail。
+#
+# 下游安装（钉版本的 wheel URL，无凭据 pip install）：
+#   mskit @ https://github.com/WangYiTao0/mskit/releases/download/v0.1.0/mskit-0.1.0-py3-none-any.whl
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: 版本闸门 → 检查与测试 → 构建 wheel → 发 Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: 1/6 取代码
+        uses: actions/checkout@v4
+
+      - name: 2/6 装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 3/6 版本一致性闸门（装依赖之前）
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "本次 tag：$TAG"
+          python scripts/check_tag_version.py "$TAG" pyproject.toml
+
+      - name: 4/6 装依赖 + ruff + pytest 全量
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          ruff check .
+          python -m pytest -q -rs
+
+      - name: 5/6 构建 wheel + sdist
+        run: |
+          python -m build
+          ls -1 dist
+
+      - name: 6/6 发 Release（自带 GITHUB_TOKEN，零 PAT）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "mskit $TAG" \
+            --notes "自动发布（.github/workflows/release.yml）。下游 requirements 写钉版本的 wheel URL 安装：mskit @ https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/mskit-${TAG#v}-py3-none-any.whl"

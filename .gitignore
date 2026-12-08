@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.sediment/
+# 本仓是纯后端库，不纳管 uv.lock，由各消费者独立解析依赖。
+uv.lock

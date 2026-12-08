@@ -1,0 +1,75 @@
+[project]
+name = "mskit"
+# 版本号只写这里一处（tests/test_version.py 盯着这个单一真源）。
+# 发布：git tag v<版本号> && git push origin v<版本号>，
+# CI 在装依赖之前核对 tag 与这里一致，不一致当场 fail（scripts/check_tag_version.py）。
+version = "0.1.0"
+description = "MS-Launchpad 小程序纯后端运行底座：数据目录、单实例、运行日志落盘与清理、一键脱敏诊断包、异常兜底"
+readme = "README.md"
+# 与 MS-Launchpad 小程序运行环境对齐（3.11 起有 tomllib）。
+requires-python = ">=3.11"
+# 运行时严格零第三方依赖：纯 Python 标准库，严禁引入 pywebview 或 msui。
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    # tests/test_wheel.py 用 python -m build --no-isolation 真构建一次 wheel。
+    "build>=1.0",
+    "hatchling",
+    # 与 MS-Launchpad 仓群对齐的 ruff 版本。
+    "ruff==0.16.0",
+]
+
+# PEP 735 开发依赖组：uv run pytest / uv run ruff check . 默认装 dev 组，
+# 且不写入 wheel METADATA，保证运行时零依赖。
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "build>=1.0",
+    "hatchling",
+    "ruff==0.16.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mskit"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "."]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+select = [
+    "F",
+    "E4",
+    "E7",
+    "E9",
+    "E402",
+    "E731",
+    "B",
+    "S",
+    "BLE",
+    "PLE",
+    "PLW",
+    "SIM",
+    "RUF",
+    "UP",
+]
+ignore = [
+    # 本仓注释与中文报错提示使用全角标点，排除误报。
+    "RUF001",
+    "RUF002",
+    "RUF003",
+    # 显式保留 encoding="utf-8" / .encode("utf-8")，避免 Windows 代码页隐患。
+    "UP012",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S603", "S106"]
