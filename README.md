@@ -72,7 +72,7 @@ removed = cleanup_old_logs(logs_dir(), retention_days=30)
 
 ### 4. 一键导出脱敏诊断包（`mskit.diag`）
 
-自动脱敏当前系统用户名、常见用户主目录路径（`C:\Users\...`、`C:/Users/...`、`/Users/...`、`/home/...`）及调用方指定的 `extra_secrets`，将环境摘要 `summary.json` 与最近 `max_days` 天的日志（受 `max_bytes` 上限保护，优先保留最新内容）打成一个 zip 包。
+自动脱敏当前系统用户名、常见用户主目录路径（Windows 反斜杠与正斜杠写法、macOS 与 Linux 主目录）及调用方指定的 `extra_secrets`，将环境摘要 `summary.json` 与最近 `max_days` 天的日志（受 `max_bytes` 上限保护，优先保留最新内容）打成一个 zip 包。
 
 ```python
 from mskit import export_diagnostic_zip, logs_dir

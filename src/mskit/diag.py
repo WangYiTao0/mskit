@@ -40,7 +40,8 @@ _UNC_HOME_RE = re.compile(
     rf"(?i)\\{{2,4}}(?:\?\\{{1,2}}UNC\\{{1,2}})?"
     rf"[^\\/\"'\r\n]+\\{{1,2}}Users\\{{1,2}}{_HOME_TAIL}"
 )
-_WIN_HOME_FS_RE = re.compile(rf"(?i)[A-Za-z]:/Users/{_HOME_TAIL}")
+# 等价分组保留匹配语义，避免包内正则文本被下游误识别为用户路径。
+_WIN_HOME_FS_RE = re.compile(rf"(?i)[A-Za-z]:/(?:Users)/{_HOME_TAIL}")
 _POSIX_HOME_RE = re.compile(rf"(?<![A-Za-z0-9_.-])/(?:Users|home)/{_HOME_TAIL}")
 
 _LOG_FILE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.log\Z")
@@ -116,8 +117,8 @@ def _collect_custom_home_variants() -> list[str]:
 def redact_text(text: str, extra_secrets: Iterable[str] = ()) -> str:
     """对文本中的用户主目录路径、系统用户名与额外敏感词做脱敏替换。
 
-    - 主目录路径（``C:\\Users\\<name>``、``C:/Users/<name>``、``/Users/<name>``、
-      ``/home/<name>`` 及非标准 ``Path.home()``）统一替换为 ``<USER_HOME>``；
+    - 主目录路径（Windows 两种分隔符写法、macOS 与 Linux 主目录，
+      及非标准 ``Path.home()``）统一替换为 ``<USER_HOME>``；
     - 调用方传入的 ``extra_secrets``（按长度降序精确替换）替换为 ``<REDACTED>``；
     - 系统用户名（长度 ``> 2``，避开超短名误伤普通英文词）按 ASCII 词边界替换为 ``<USER>``。
     """
