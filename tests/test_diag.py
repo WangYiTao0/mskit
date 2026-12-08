@@ -337,8 +337,15 @@ def test_atomic_zip_failure_preserves_existing_target(tmp_path, monkeypatch, sta
     assert set(tmp_path.iterdir()) == before
 
 
-def test_diagnostic_ignores_newline_suffixed_filename(tmp_path):
-    (tmp_path / "2020-01-01.log\n").write_text("must not export")
+def test_diagnostic_ignores_newline_suffixed_filename(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    # Windows 禁止真实文件名包含换行；通过目录枚举模拟该输入。
+    backing = tmp_path / "odd.log"
+    backing.write_text("must not export")
+    odd = Mock(wraps=backing)
+    odd.name = "2020-01-01.log\n"
+    monkeypatch.setattr(Path, "iterdir", lambda self: iter([odd]))
     result = export_diagnostic_zip(tmp_path / "out.zip", app_id="demo", app_version="1",
                                    log_dir=tmp_path)
     assert result.log_files == []
@@ -346,7 +353,7 @@ def test_diagnostic_ignores_newline_suffixed_filename(tmp_path):
 
 def test_truncated_line_does_not_leak_partial_secret(tmp_path):
     path = tmp_path / "2026-12-08.log"
-    path.write_text("x" * 1000 + "secret-xyz\nsafe final line\n")
+    path.write_text("x" * 1000 + "secret-xyz\nsafe final line\n", newline="\n")
     result = export_diagnostic_zip(tmp_path / "out.zip", app_id="demo", app_version="1",
                                    log_dir=tmp_path, max_bytes=24,
                                    extra_secrets=["secret-xyz"])

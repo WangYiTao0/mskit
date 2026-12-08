@@ -287,12 +287,19 @@ def test_slow_disk_never_blocks_concurrent_since(tmp_path: Path, monkeypatch):
     assert [e["text"] for e in read_log_file(tmp_path / "2026-11-18.log")] == ["慢写-1", "并发-2"]
 
 
-def test_cleanup_preserves_newline_suffixed_filename(tmp_path):
+def test_cleanup_preserves_newline_suffixed_filename(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
     from mskit.runlog import cleanup_old_logs
 
-    odd = tmp_path / "2020-01-01.log\n"
-    odd.write_text("keep")
+    # Windows 禁止真实文件名包含换行；保留真实文件验证不会误删。
+    backing = tmp_path / "odd.log"
+    backing.write_text("keep")
+    odd = Mock(wraps=backing)
+    odd.name = "2020-01-01.log\n"
     normal = tmp_path / "2020-01-01.log"
     normal.write_text("remove")
+    monkeypatch.setattr(Path, "iterdir", lambda self: iter([odd, normal]))
     assert cleanup_old_logs(tmp_path) == [normal]
-    assert odd.read_text() == "keep"
+    odd.unlink.assert_not_called()
+    assert backing.read_text() == "keep"
