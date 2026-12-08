@@ -31,8 +31,8 @@ __all__ = [
     "redact_text",
 ]
 
-# 用户名允许空格；路径分隔符、引号、换行和字符串结束界定用户名段。
-_HOME_TAIL = r"[^\\/\"'\r\n]+"
+# 用户名允许空格和内部单引号；末尾单引号属于路径外的引号。
+_HOME_TAIL = r"[^\\/\"'\r\n]+(?:'[^\\/\"'\r\n]+)*"
 _WIN_HOME_BS_RE = re.compile(
     rf"(?i)(?:\\{{2,4}}\?\\{{1,2}})?[A-Za-z]:\\{{1,2}}Users\\{{1,2}}{_HOME_TAIL}"
 )
@@ -282,10 +282,11 @@ def export_diagnostic_zip(
     read_errors: list[str] = []
     truncated = False
     remaining = effective_max_bytes
+    remaining_read_bytes = effective_max_bytes
 
     for index, log_path in enumerate(selected_logs):
         arcname = f"logs/{log_path.name}"
-        if remaining <= 0:
+        if remaining <= 0 or remaining_read_bytes <= 0:
             truncated = True
             omitted_files.extend(f"logs/{path.name}" for path in selected_logs[index:])
             break
@@ -293,9 +294,11 @@ def export_diagnostic_zip(
             # 限制输入读取量；日志在读取期间增长也不会超本次预算。
             with log_path.open("rb") as stream:
                 size = stream.seek(0, os.SEEK_END)
-                offset = max(0, size - remaining)
+                offset = max(0, size - remaining_read_bytes)
                 stream.seek(offset)
-                raw_bytes = stream.read(min(size, remaining))
+                raw_bytes = stream.read(min(size, remaining_read_bytes))
+                # 脱敏和丢弃不完整首行会缩短输出，不能因此补回输入读取预算。
+                remaining_read_bytes -= len(raw_bytes)
         except OSError:
             read_errors.append(arcname)
             continue

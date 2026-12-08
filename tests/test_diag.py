@@ -361,3 +361,77 @@ def test_atomic_zip_success_replaces_existing_target(tmp_path):
     with zipfile.ZipFile(target) as archive:
         assert archive.namelist() == ["summary.json"]
     assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.parametrize("home", [
+    r"C:\Users\Alice O'Connor",
+    r"\\server\Users\Alice O'Connor",
+    r"\\?\C:\Users\Alice O'Connor",
+    r"\\?\UNC\server\Users\Alice O'Connor",
+    "C:/Users/Alice O'Connor",
+    "/Users/Alice O'Connor",
+])
+@pytest.mark.parametrize("suffix", [r"\file.txt", "/file.txt", "", "\n"])
+@pytest.mark.parametrize("quote", ["", "'", '"'])
+def test_home_paths_with_apostrophe(home, suffix, quote):
+    assert redact_text(quote + home + suffix + quote) == quote + "<USER_HOME>" + suffix + quote
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("suffix", [r"\file.txt", ""])
+def test_quoted_home_preserves_external_quote(quote, suffix):
+    assert redact_text(quote + r"C:\Users\Alice" + suffix + quote) == (
+        quote + "<USER_HOME>" + suffix + quote
+    )
+
+
+@pytest.mark.parametrize("file_size", [50, 60])
+def test_multiple_logs_share_input_read_budget(tmp_path, monkeypatch, file_size):
+    logs = [tmp_path / f"2026-12-{day:02d}.log" for day in (8, 7, 6)]
+    secret = "s" * (file_size - 1)
+    for path in logs:
+        path.write_bytes((secret + "\n").encode())
+    real_open = Path.open
+    reads = []
+    opened = []
+
+    class CountingReader:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.stream.close()
+
+        def seek(self, *args):
+            return self.stream.seek(*args)
+
+        def read(self, size=-1):
+            assert size >= 0
+            data = self.stream.read(size)
+            reads.append(len(data))
+            return data
+
+    def counted_open(path, *args, **kwargs):
+        stream = real_open(path, *args, **kwargs)
+        if path in logs and args == ("rb",):
+            opened.append(path)
+            return CountingReader(stream)
+        return stream
+
+    monkeypatch.setattr(Path, "open", counted_open)
+    result = export_diagnostic_zip(
+        tmp_path / "out.zip", app_id="demo", app_version="1", log_dir=tmp_path,
+        max_bytes=100, extra_secrets=[secret],
+    )
+    assert sum(reads) <= 100
+    assert reads == [file_size, 100 - file_size]
+    assert opened == logs[:2]
+    assert result.truncated
+    with zipfile.ZipFile(result.zip_path) as archive:
+        assert sum(len(archive.read(name)) for name in result.log_files) <= 100
+        assert archive.read("logs/2026-12-08.log") == b"<REDACTED>\n"
+        summary = json.loads(archive.read("summary.json"))
+        assert "logs/2026-12-06.log" in summary["omitted_files"]
