@@ -18,7 +18,7 @@ import sys
 import zipfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 
 from mskit.paths import data_dir, logs_dir
@@ -149,7 +149,7 @@ def _redact_value(value: Any, extra_secrets: Iterable[str] = ()) -> Any:
         return value
     if isinstance(value, str):
         return redact_text(value, extra_secrets=extra_secrets)
-    if isinstance(value, Path):
+    if isinstance(value, PurePath):
         return redact_text(str(value), extra_secrets=extra_secrets)
     if isinstance(value, Mapping):
         return {

@@ -5,7 +5,7 @@ import getpass
 import importlib.metadata
 import json
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from mskit.diag import DiagnosticResult, collect_env_info, export_diagnostic_zip, redact_text
 from mskit.paths import DATA_DIR_ENV
@@ -68,7 +68,12 @@ def test_collect_env_info_includes_expected_fields_and_redacts_extra(monkeypatch
     info = collect_env_info(
         app_id="pqpr",
         app_version="1.4.0",
-        extra={"work_dir": Path("/Users/David.Wang3/work"), "owner": "David.Wang3"},
+        extra={
+            "posix_dir": PurePosixPath("/Users/David.Wang3/work"),
+            "win_dir": PureWindowsPath(r"C:\Users\David.Wang3\work"),
+            "home_sub": Path.home() / "work",
+            "owner": "David.Wang3",
+        },
         extra_secrets=["EMP-9527"],
     )
 
@@ -80,7 +85,9 @@ def test_collect_env_info_includes_expected_fields_and_redacts_extra(monkeypatch
     assert info["platform"]
     assert isinstance(info["frozen"], bool)
     assert "T" in info["generated_at"]
-    assert info["extra"]["work_dir"] == "<USER_HOME>/work"
+    assert info["extra"]["posix_dir"] == "<USER_HOME>/work"
+    assert info["extra"]["win_dir"] == r"<USER_HOME>\work"
+    assert info["extra"]["home_sub"].startswith("<USER_HOME>")
     assert info["extra"]["owner"] == "<USER>"
 
 
