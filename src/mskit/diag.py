@@ -15,6 +15,7 @@ import os
 import platform as std_platform
 import re
 import sys
+import tempfile
 import zipfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -30,13 +31,19 @@ __all__ = [
     "redact_text",
 ]
 
-# 路径中用户名段的终止字符：遇到路径分隔符、空白、常见引号或中英文标点即停。
-_HOME_TAIL = r"[^\\/\s\"'<>|:;,)\]\}，。；：、！？]+"
-_WIN_HOME_BS_RE = re.compile(rf"(?i)[A-Za-z]:\\{{1,2}}Users\\{{1,2}}{_HOME_TAIL}")
+# 用户名允许空格；路径分隔符、引号、换行和字符串结束界定用户名段。
+_HOME_TAIL = r"[^\\/\"'\r\n]+"
+_WIN_HOME_BS_RE = re.compile(
+    rf"(?i)(?:\\{{2,4}}\?\\{{1,2}})?[A-Za-z]:\\{{1,2}}Users\\{{1,2}}{_HOME_TAIL}"
+)
+_UNC_HOME_RE = re.compile(
+    rf"(?i)\\{{2,4}}(?:\?\\{{1,2}}UNC\\{{1,2}})?"
+    rf"[^\\/\"'\r\n]+\\{{1,2}}Users\\{{1,2}}{_HOME_TAIL}"
+)
 _WIN_HOME_FS_RE = re.compile(rf"(?i)[A-Za-z]:/Users/{_HOME_TAIL}")
 _POSIX_HOME_RE = re.compile(rf"(?<![A-Za-z0-9_.-])/(?:Users|home)/{_HOME_TAIL}")
 
-_LOG_FILE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.log$")
+_LOG_FILE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.log\Z")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _TRUNCATION_BANNER = "[已按大小上限裁剪，仅保留本文件最新末尾内容]\n".encode("utf-8")
 
@@ -79,6 +86,7 @@ def _collect_system_usernames() -> list[str]:
 
 
 def _redact_standard_homes(text: str) -> str:
+    text = _UNC_HOME_RE.sub("<USER_HOME>", text)
     text = _WIN_HOME_BS_RE.sub("<USER_HOME>", text)
     text = _WIN_HOME_FS_RE.sub("<USER_HOME>", text)
     text = _POSIX_HOME_RE.sub("<USER_HOME>", text)
@@ -178,6 +186,7 @@ def collect_env_info(
     """采集应用与运行环境摘要，并对文本字段执行脱敏处理。"""
     from mskit import get_version
 
+    extra_secrets = tuple(extra_secrets)
     info: dict[str, Any] = {
         "app_id": redact_text(str(app_id), extra_secrets=extra_secrets),
         "app_version": redact_text(str(app_version), extra_secrets=extra_secrets),
@@ -260,7 +269,6 @@ def export_diagnostic_zip(
     """
     secrets_tuple = tuple(extra_secrets)
     target_path = Path(output_path) if output_path is not None else _default_zip_path(app_id)
-    target_path.parent.mkdir(parents=True, exist_ok=True)
 
     source_log_dir = Path(log_dir) if log_dir is not None else logs_dir()
     effective_max_days = max(0, int(max_days))
@@ -275,35 +283,48 @@ def export_diagnostic_zip(
     truncated = False
     remaining = effective_max_bytes
 
-    for log_path in selected_logs:
+    for index, log_path in enumerate(selected_logs):
         arcname = f"logs/{log_path.name}"
+        if remaining <= 0:
+            truncated = True
+            omitted_files.extend(f"logs/{path.name}" for path in selected_logs[index:])
+            break
         try:
-            raw_text = log_path.read_text(encoding="utf-8", errors="replace")
+            # 限制输入读取量；日志在读取期间增长也不会超本次预算。
+            with log_path.open("rb") as stream:
+                size = stream.seek(0, os.SEEK_END)
+                offset = max(0, size - remaining)
+                stream.seek(offset)
+                raw_bytes = stream.read(min(size, remaining))
         except OSError:
             read_errors.append(arcname)
             continue
 
+        source_truncated = offset > 0
+        if source_truncated:
+            # 丢掉不完整的首行，防止半截用户名或密钥绕过脱敏。
+            _, separator, raw_bytes = raw_bytes.partition(b"\n")
+            if not separator:
+                raw_bytes = b""
+        raw_text = raw_bytes.decode("utf-8", errors="replace")
         redacted_bytes = redact_text(raw_text, extra_secrets=secrets_tuple).encode("utf-8")
-        if len(redacted_bytes) <= remaining:
+        if not source_truncated and len(redacted_bytes) <= remaining:
             included_logs.append((arcname, redacted_bytes))
             remaining -= len(redacted_bytes)
             continue
 
         truncated = True
-        if remaining > 0:
-            if remaining > len(_TRUNCATION_BANNER):
-                tail = _valid_utf8_tail(redacted_bytes, remaining - len(_TRUNCATION_BANNER))
-                payload = _TRUNCATION_BANNER + tail
-            else:
-                payload = _valid_utf8_tail(redacted_bytes, remaining)
-            if payload:
-                included_logs.append((arcname, payload))
-                partially_truncated.append(arcname)
-            else:
-                omitted_files.append(arcname)
-            remaining = 0
+        if remaining > len(_TRUNCATION_BANNER):
+            tail = _valid_utf8_tail(redacted_bytes, remaining - len(_TRUNCATION_BANNER))
+            payload = _TRUNCATION_BANNER + tail
+        else:
+            payload = _valid_utf8_tail(redacted_bytes, remaining)
+        if payload:
+            included_logs.append((arcname, payload))
+            partially_truncated.append(arcname)
         else:
             omitted_files.append(arcname)
+        remaining = 0
 
     # 选材时按新到旧优先，落盘进 zip 按日期正序排列便于维护者阅读。
     ordered_logs = sorted(included_logs, key=lambda item: item[0])
@@ -334,12 +355,25 @@ def export_diagnostic_zip(
     }
     summary_bytes = json.dumps(summary, ensure_ascii=False, indent=2).encode("utf-8")
 
-    with zipfile.ZipFile(target_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("summary.json", summary_bytes)
-        for arcname, payload in ordered_logs:
-            zf.writestr(arcname, payload)
+    temporary_path: Path | None = None
+    try:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=target_path.parent, prefix=f".{target_path.name}.", suffix=".tmp", delete=False
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+        with zipfile.ZipFile(temporary_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("summary.json", summary_bytes)
+            for arcname, payload in ordered_logs:
+                zf.writestr(arcname, payload)
+        size_bytes = temporary_path.stat().st_size
+        os.replace(temporary_path, target_path)
+    except Exception as exc:
+        raise OSError("诊断包导出失败，请检查目标目录权限和磁盘空间。") from exc
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
-    size_bytes = target_path.stat().st_size
     return DiagnosticResult(
         zip_path=target_path,
         log_files=log_names,

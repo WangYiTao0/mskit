@@ -56,10 +56,9 @@ def _validate_app_id(app_id: str) -> str:
         raise TypeError(
             f"app_id 必须是非空字符串（miniprog.toml 的 id），收到 {type(app_id).__name__}"
         )
-    normalized = app_id.strip()
-    if not normalized:
+    if not app_id.strip():
         raise ValueError("app_id 不能为空或纯空白：空 id 会导致不同小程序共用同一把单实例锁。")
-    return normalized
+    return app_id
 
 
 def mutex_name(app_id: str) -> str:

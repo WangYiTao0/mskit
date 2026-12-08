@@ -116,7 +116,7 @@ def test_named_mutex_blocks_second_acquire():
 
 def test_mutex_name_and_lock_path_align_with_msui():
     assert single_instance.mutex_name("counter") == "Local\\msui-counter"
-    assert single_instance.mutex_name("  counter  ") == "Local\\msui-counter"
+    assert single_instance.mutex_name("  counter  ") == "Local\\msui-  counter  "
     path = single_instance.lock_path("counter")
     assert path.name == "msui-counter.lock"
     assert path.parent == Path(tempfile.gettempdir())
@@ -248,3 +248,13 @@ def test_set_foreground_restores_only_when_minimized(
         expected.append(("ShowWindow", (4242, single_instance.SW_RESTORE)))
     expected.append(("SetForegroundWindow", (4242,)))
     assert calls == expected
+
+
+@pytest.mark.parametrize("app_id", ["counter", "  counter  ", "\tcounter\t", "工具"])
+def test_msui_naming_contract_preserves_nonempty_id(app_id):
+    # msui/src/msui/single_instance.py uses these literal formats, with no normalization.
+    assert single_instance.mutex_name(app_id) == f"Local\\msui-{app_id}"
+    assert single_instance.lock_path(app_id) == Path(tempfile.gettempdir()) / f"msui-{app_id}.lock"
+    seen = []
+    assert not single_instance.acquire(app_id, acquire_lock=seen.append)
+    assert seen == [app_id]

@@ -285,3 +285,14 @@ def test_slow_disk_never_blocks_concurrent_since(tmp_path: Path, monkeypatch):
         reader.join(timeout=5)
 
     assert [e["text"] for e in read_log_file(tmp_path / "2026-11-18.log")] == ["慢写-1", "并发-2"]
+
+
+def test_cleanup_preserves_newline_suffixed_filename(tmp_path):
+    from mskit.runlog import cleanup_old_logs
+
+    odd = tmp_path / "2020-01-01.log\n"
+    odd.write_text("keep")
+    normal = tmp_path / "2020-01-01.log"
+    normal.write_text("remove")
+    assert cleanup_old_logs(tmp_path) == [normal]
+    assert odd.read_text() == "keep"

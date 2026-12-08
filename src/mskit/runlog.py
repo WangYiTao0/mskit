@@ -38,7 +38,7 @@ RUN_STATUSES = ("ok", "error", "stopped")
 
 _INDENT = "    "
 _HEADER_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) \[(.+?)\](?: (.*))?$")
-_LOG_FILE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.log$")
+_LOG_FILE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.log\Z")
 _LEVEL_BY_LABEL = {label: level for level, label in LEVEL_LABELS.items()}
 
 

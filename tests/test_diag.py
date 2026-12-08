@@ -5,6 +5,8 @@ import getpass
 import importlib.metadata
 import json
 import zipfile
+
+import pytest
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from mskit.diag import DiagnosticResult, collect_env_info, export_diagnostic_zip, redact_text
@@ -157,7 +159,7 @@ def test_export_diagnostic_zip_truncates_by_max_bytes_prioritizing_newest_logs(t
     log_dir.mkdir()
     (log_dir / "2026-12-06.log").write_text("旧日志-" * 80, encoding="utf-8")
     (log_dir / "2026-12-07.log").write_text("中间日志-" * 80, encoding="utf-8")
-    (log_dir / "2026-12-08.log").write_text("最新日志尾部标志-" * 40, encoding="utf-8")
+    (log_dir / "2026-12-08.log").write_text("最新日志尾部标志-\n" * 40, encoding="utf-8")
 
     out_zip = tmp_path / "capped.zip"
     max_bytes = 300
@@ -238,3 +240,124 @@ def test_collect_env_info_reads_installed_msui_version(monkeypatch):
     monkeypatch.setattr(importlib.metadata, "version", fake_version)
     info = collect_env_info(app_id="demo", app_version="1.0.0")
     assert info["msui_version"] == "0.16.1"
+
+
+@pytest.mark.parametrize("home", [
+    r"C:\Users\Alice Smith", "C:/Users/Alice Smith", "/Users/Alice Smith",
+    r"\\server\Users\Alice", r"\\?\C:\Users\Alice Smith",
+    r"\\?\UNC\server\Users\Alice",
+])
+@pytest.mark.parametrize("suffix", ["/file.txt", '"', "\n", ""])
+def test_home_paths_with_spaces_and_unc(home, suffix):
+    assert redact_text(home + suffix) == "<USER_HOME>" + suffix
+
+
+def test_env_secrets_iterator_redacts_every_field():
+    info = collect_env_info("secret-xyz", "secret-xyz",
+                            extra={"secret-xyz": ["secret-xyz", "secret-xyz"]},
+                            extra_secrets=iter(["secret-xyz"]))
+    assert "secret-xyz" not in json.dumps(info)
+    assert info["extra"]["<REDACTED>"] == ["<REDACTED>", "<REDACTED>"]
+
+
+@pytest.mark.parametrize("budget", [0, 301])
+def test_log_read_is_bounded_and_stops_at_budget(tmp_path, monkeypatch, budget):
+    newest = tmp_path / "2026-12-08.log"
+    newest.write_bytes(("私密旧内容\n" * 100000 + "最新内容\n" * 100).encode())
+    older = tmp_path / "2026-12-07.log"
+    older.write_text("older")
+    real_open = Path.open
+    reads = []
+
+    class BoundedReader:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.stream.close()
+
+        def seek(self, *args):
+            return self.stream.seek(*args)
+
+        def tell(self):
+            return self.stream.tell()
+
+        def read(self, size=-1):
+            assert 0 <= size <= budget
+            reads.append(size)
+            return self.stream.read(size)
+
+    def guarded_open(path, *args, **kwargs):
+        if path in (newest, older):
+            assert budget > 0
+            assert path == newest
+            assert args == ("rb",)
+            return BoundedReader(real_open(path, *args, **kwargs))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guarded_open)
+    result = export_diagnostic_zip(tmp_path / "out.zip", app_id="demo", app_version="1",
+                                   log_dir=tmp_path, max_bytes=budget)
+    assert result.truncated
+    with zipfile.ZipFile(result.zip_path) as archive:
+        summary = json.loads(archive.read("summary.json"))
+        assert "logs/2026-12-07.log" in summary["omitted_files"]
+        if budget:
+            payload = archive.read("logs/2026-12-08.log")
+            assert len(payload) <= budget
+            assert "最新内容" in payload.decode("utf-8")
+            assert "\ufffd" not in payload.decode("utf-8")
+            assert summary["partially_truncated_files"] == ["logs/2026-12-08.log"]
+        else:
+            assert not result.log_files
+    assert sum(reads) <= budget
+
+
+@pytest.mark.parametrize("stage", ["write", "replace"])
+def test_atomic_zip_failure_preserves_existing_target(tmp_path, monkeypatch, stage):
+    import mskit.diag as diag
+
+    target = tmp_path / "existing.zip"
+    target.write_bytes(b"original archive")
+    before = set(tmp_path.iterdir())
+
+    def fail(*args, **kwargs):
+        raise OSError("simulated failure")
+
+    if stage == "write":
+        monkeypatch.setattr(zipfile.ZipFile, "writestr", fail)
+    else:
+        monkeypatch.setattr(diag.os, "replace", fail)
+    with pytest.raises(OSError, match="诊断包"):
+        export_diagnostic_zip(target, app_id="demo", app_version="1", log_dir=tmp_path)
+    assert target.read_bytes() == b"original archive"
+    assert set(tmp_path.iterdir()) == before
+
+
+def test_diagnostic_ignores_newline_suffixed_filename(tmp_path):
+    (tmp_path / "2020-01-01.log\n").write_text("must not export")
+    result = export_diagnostic_zip(tmp_path / "out.zip", app_id="demo", app_version="1",
+                                   log_dir=tmp_path)
+    assert result.log_files == []
+
+
+def test_truncated_line_does_not_leak_partial_secret(tmp_path):
+    path = tmp_path / "2026-12-08.log"
+    path.write_text("x" * 1000 + "secret-xyz\nsafe final line\n")
+    result = export_diagnostic_zip(tmp_path / "out.zip", app_id="demo", app_version="1",
+                                   log_dir=tmp_path, max_bytes=24,
+                                   extra_secrets=["secret-xyz"])
+    with zipfile.ZipFile(result.zip_path) as archive:
+        assert archive.read("logs/2026-12-08.log") == b"safe final line\n"
+
+
+def test_atomic_zip_success_replaces_existing_target(tmp_path):
+    target = tmp_path / "out.zip"
+    target.write_bytes(b"old")
+    export_diagnostic_zip(target, app_id="demo", app_version="1", log_dir=tmp_path)
+    with zipfile.ZipFile(target) as archive:
+        assert archive.namelist() == ["summary.json"]
+    assert list(tmp_path.iterdir()) == [target]

@@ -137,3 +137,46 @@ def test_runlog_failure_still_invokes_on_error_and_default_app_name_message(monk
     assert len(reports) == 1
     assert reports[0].user_message.startswith("程序遇到意外问题")
     assert "导出诊断日志" in reports[0].user_message
+
+
+def test_system_exit_main_passes_original_arguments(monkeypatch, tmp_path):
+    runlog = RunLog(log_dir=tmp_path)
+    calls, reports = [], []
+    monkeypatch.setattr(sys, "excepthook", lambda *args: calls.append(args))
+    exc = SystemExit(0)
+    with install_exception_hooks(runlog, on_error=reports.append):
+        sys.excepthook(SystemExit, exc, None)
+    assert calls == [(SystemExit, exc, None)]
+    assert reports == []
+    assert runlog.since()["lines"] == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_child_sys_exit_passes_to_original_hook(monkeypatch, tmp_path):
+    runlog = RunLog(log_dir=tmp_path)
+    calls, reports = [], []
+    monkeypatch.setattr(threading, "excepthook", calls.append)
+    with install_exception_hooks(runlog, on_error=reports.append):
+        thread = threading.Thread(target=lambda: sys.exit(0))
+        thread.start()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert len(calls) == 1
+    assert calls[0].exc_type is SystemExit
+    assert calls[0].exc_value.code == 0
+    assert calls[0].thread is thread
+    assert reports == []
+    assert runlog.since()["lines"] == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_child_keyboard_interrupt_passes_original_args(monkeypatch):
+    runlog = RunLog()
+    calls, reports = [], []
+    monkeypatch.setattr(threading, "excepthook", calls.append)
+    args = threading.ExceptHookArgs((KeyboardInterrupt, KeyboardInterrupt(), None, None))
+    with install_exception_hooks(runlog, on_error=reports.append):
+        threading.excepthook(args)
+    assert calls == [args]
+    assert reports == []
+    assert runlog.since()["lines"] == []

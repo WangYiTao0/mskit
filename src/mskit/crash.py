@@ -1,6 +1,6 @@
 """未捕获异常兜底：统一接管主线程与子线程异常并落盘。
 
-接管 ``sys.excepthook`` 与 ``threading.excepthook``（放行 ``KeyboardInterrupt``），
+接管 ``sys.excepthook`` 与 ``threading.excepthook``（放行 ``KeyboardInterrupt`` 与 ``SystemExit``），
 在发生未捕获异常时：
 1. 生成包含面向业务用户的中文人话提示与技术堆栈摘要的 :class:`CrashReport`；
 2. 自动写入 ``RunLog.error(...)`` 触发落盘；
@@ -138,7 +138,7 @@ def install_exception_hooks(
         exc_value: BaseException,
         exc_tb: TracebackType | None,
     ) -> None:
-        if issubclass(exc_type, KeyboardInterrupt):
+        if issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
             prev_sys_hook(exc_type, exc_value, exc_tb)
             return
         report = _build_crash_report(
@@ -151,7 +151,7 @@ def install_exception_hooks(
         _dispatch(report)
 
     def _threading_hook(args: threading.ExceptHookArgs) -> None:
-        if args.exc_type is not None and issubclass(args.exc_type, KeyboardInterrupt):
+        if args.exc_type is not None and issubclass(args.exc_type, (KeyboardInterrupt, SystemExit)):
             prev_threading_hook(args)
             return
         exc_type = args.exc_type if args.exc_type is not None else BaseException
