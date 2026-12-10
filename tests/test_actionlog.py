@@ -194,3 +194,52 @@ def test_read_action_log_file_skips_blank_and_corrupt_lines(tmp_path: Path):
     )
     records = read_action_log_file(file_path)
     assert [r["action"] for r in records] == ["ok1", "ok2"]
+
+
+def test_actionlog_redacts_numeric_secrets_non_finite_floats_and_key_collisions(tmp_path: Path):
+    alog = ActionLog(
+        log_dir=tmp_path,
+        extra_secrets=["10086", "9527.5", "KEY-A", "KEY-B", "KEY-C"],
+        clock=lambda: dt.datetime(2026, 12, 8, 15, 0, 0),
+    )
+
+    entry = alog.record(
+        "submit_form",
+        duration_ms=float("nan"),  # type: ignore[arg-type]
+        detail={
+            "emp_id": 10086,
+            "score": 9527.5,
+            "safe_count": 42,
+            "flag": True,
+            "nested": [10086, float("nan"), float("inf"), float("-inf")],
+            "KEY-A": "v1",
+            "KEY-B": "v2",
+            "KEY-C": "v3",
+        },
+    )
+
+    assert entry["duration_ms"] is None
+    detail = entry["detail"]
+    assert detail["emp_id"] == "<REDACTED>"
+    assert detail["score"] == "<REDACTED>"
+    assert detail["safe_count"] == 42
+    assert detail["flag"] is True
+    assert detail["nested"] == ["<REDACTED>", "NaN", "Infinity", "-Infinity"]
+    assert detail["<REDACTED>"] == "v1"
+    assert detail["<REDACTED>-2"] == "v2"
+    assert detail["<REDACTED>-3"] == "v3"
+
+    raw = (tmp_path / "actions-2026-12-08.jsonl").read_text(encoding="utf-8")
+    assert "10086" not in raw
+    assert "9527.5" not in raw
+    assert "KEY-A" not in raw
+    assert "KEY-B" not in raw
+    assert "KEY-C" not in raw
+
+    # 严格标准 JSON 解析（若存在裸 NaN/Infinity 则抛错）
+    def _forbid_constant(val: str) -> None:
+        raise AssertionError(f"发现非法 JSON 常量: {val}")
+
+    parsed = json.loads(raw.strip(), parse_constant=_forbid_constant)
+    assert parsed["detail"]["nested"] == ["<REDACTED>", "NaN", "Infinity", "-Infinity"]
+    assert parsed["detail"]["<REDACTED>-3"] == "v3"

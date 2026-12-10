@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import datetime as dt
 import json
+import math
 import re
 import threading
 from collections import deque
@@ -22,6 +23,7 @@ from typing import Any
 from mskit.diag import redact_text
 
 __all__ = [
+    "ACTION_LOG_FILE_RE",
     "ACTION_SOURCES",
     "ACTION_STATUSES",
     "ActionLog",
@@ -32,7 +34,8 @@ __all__ = [
 ACTION_SOURCES = ("ui", "bridge", "frontend", "lifecycle", "cli")
 ACTION_STATUSES = ("ok", "error", "busy", "info")
 
-_ACTION_LOG_FILE_RE = re.compile(r"^actions-(\d{4}-\d{2}-\d{2})\.jsonl\Z")
+ACTION_LOG_FILE_RE = re.compile(r"^actions-(\d{4}-\d{2}-\d{2})\.jsonl\Z")
+_ACTION_LOG_FILE_RE = ACTION_LOG_FILE_RE
 _SHORT_FIELD_MAX_CHARS = 256
 _MAX_DETAIL_DEPTH = 4
 _MAX_DETAIL_ITEMS = 50
@@ -124,6 +127,15 @@ def _sanitize_text(text: str, *, max_chars: int, extra_secrets: tuple[str, ...])
     return _truncate_text(redacted, max_chars)
 
 
+def _unique_dict_key(existing: Mapping[str, Any], key: str) -> str:
+    if key not in existing:
+        return key
+    suffix = 2
+    while f"{key}-{suffix}" in existing:
+        suffix += 1
+    return f"{key}-{suffix}"
+
+
 def _sanitize_detail(
     value: Any,
     *,
@@ -131,7 +143,17 @@ def _sanitize_detail(
     extra_secrets: tuple[str, ...],
     depth: int = 0,
 ) -> Any:
-    if value is None or isinstance(value, (bool, int, float)):
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    if isinstance(value, (int, float)):
+        if extra_secrets:
+            text_val = str(value)
+            if redact_text(text_val, extra_secrets=extra_secrets) != text_val:
+                return "<REDACTED>"
         return value
     if isinstance(value, str):
         return _sanitize_text(value, max_chars=max_chars, extra_secrets=extra_secrets)
@@ -143,11 +165,13 @@ def _sanitize_detail(
         sanitized_dict: dict[str, Any] = {}
         for idx, (k, v) in enumerate(value.items()):
             if idx >= _MAX_DETAIL_ITEMS:
-                sanitized_dict["__truncated__"] = f"已省略其余 {len(value) - idx} 项"
+                trunc_key = _unique_dict_key(sanitized_dict, "__truncated__")
+                sanitized_dict[trunc_key] = f"已省略其余 {len(value) - idx} 项"
                 break
-            key = _sanitize_text(
+            raw_key = _sanitize_text(
                 str(k), max_chars=_SHORT_FIELD_MAX_CHARS, extra_secrets=extra_secrets
             )
+            key = _unique_dict_key(sanitized_dict, raw_key)
             sanitized_dict[key] = _sanitize_detail(
                 v, max_chars=max_chars, extra_secrets=extra_secrets, depth=depth + 1
             )
@@ -169,9 +193,11 @@ def _sanitize_detail(
 def _normalize_duration_ms(duration_ms: int | float | None) -> int | None:
     if duration_ms is None or isinstance(duration_ms, bool):
         return None
+    if isinstance(duration_ms, float) and not math.isfinite(duration_ms):
+        return None
     try:
         return int(duration_ms)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -270,7 +296,10 @@ class ActionLog:
             self._entries.append(entry)
             if self.log_dir is None:
                 return copy.deepcopy(entry)
-            line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
+            line = (
+                json.dumps(entry, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                + "\n"
+            )
             self._pending_writes.append((now.date(), line))
 
         self._flush_pending_writes()

@@ -48,8 +48,21 @@ def _windows_known_desktop_dir() -> Path | None:
         return None
     guid = _GUID.from_buffer_copy(uuid.UUID(_FOLDERID_DESKTOP_STR).bytes_le)
     ptr = ctypes.c_void_p()
+    sh_get_known_folder_path = windll.shell32.SHGetKnownFolderPath
+    co_task_mem_free = windll.ole32.CoTaskMemFree
+    with contextlib.suppress(AttributeError, TypeError):
+        sh_get_known_folder_path.argtypes = [
+            ctypes.POINTER(_GUID),
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        sh_get_known_folder_path.restype = ctypes.c_int32
+    with contextlib.suppress(AttributeError, TypeError):
+        co_task_mem_free.argtypes = [ctypes.c_void_p]
+        co_task_mem_free.restype = None
     try:
-        hr = windll.shell32.SHGetKnownFolderPath(
+        hr = sh_get_known_folder_path(
             ctypes.byref(guid),
             ctypes.c_uint32(0),
             ctypes.c_void_p(0),
@@ -64,7 +77,7 @@ def _windows_known_desktop_dir() -> Path | None:
     finally:
         if ptr.value:
             with contextlib.suppress(Exception):
-                windll.ole32.CoTaskMemFree(ptr)
+                co_task_mem_free(ptr)
 
 
 def desktop_dir() -> Path | None:

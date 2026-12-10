@@ -14,7 +14,6 @@ import json
 import os
 import platform as std_platform
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -49,13 +48,16 @@ _WIN_HOME_FS_RE = re.compile(rf"(?i)[A-Za-z]:/(?:Users)/{_HOME_TAIL}")
 _POSIX_HOME_RE = re.compile(rf"(?<![A-Za-z0-9_.-])/(?:Users|home)/{_HOME_TAIL}")
 
 _LOG_FILE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.log\Z")
-_ACTION_LOG_FILE_RE = re.compile(r"^actions-(\d{4}-\d{2}-\d{2})\.jsonl\Z")
+_TIMELINE_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})")
 _RUNLOG_WARN_ERR_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) \[(告警|失败)\](?: (.*))?$")
 _RUNLOG_ANY_HEADER_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[.+?\]")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _TRUNCATION_BANNER = "[已按大小上限裁剪，仅保留本文件最新末尾内容]\n".encode("utf-8")
 _TIMELINE_MAX_ENTRIES = 200
 _TIMELINE_EMPTY_TEXT = "暂无操作记录或告警/失败日志。\n"
+_TIMELINE_ACTIONS_TRUNCATED_NOTE = (
+    "[提示] 部分或全部操作日志因体积上限被裁剪，以下时间线可能不完整。\n"
+)
 
 
 @dataclass(slots=True)
@@ -297,15 +299,11 @@ def default_diagnostic_zip_path(
     return _unique_zip_path(target_dir, stem)
 
 
-def _resolve_executable(name: str) -> str:
-    try:
-        return shutil.which(name) or name
-    except Exception:  # noqa: BLE001 - 跨平台测试模拟或异常环境时退回命令名
-        return name
-
-
 def reveal_in_file_manager(path: str | Path, *, allow_ui: bool = True) -> bool:
-    """在系统文件管理器中高亮选中目标文件；无头/测试环境或异常时静默返回 ``False``。"""
+    """在系统文件管理器中高亮选中目标文件；无头/测试环境或异常时静默返回 ``False``。
+
+    返回 ``True`` 仅表示已成功拉起文件管理器进程，不强保证系统窗口抢焦。
+    """
     if not allow_ui:
         return False
     if (
@@ -317,17 +315,42 @@ def reveal_in_file_manager(path: str | Path, *, allow_ui: bool = True) -> bool:
 
     try:
         resolved = Path(path).resolve()
+        resolved_str = str(resolved)
         if sys.platform == "win32":
-            executable = _resolve_executable("explorer")
-            cmd = [executable, f"/select,{resolved}"]
-        elif sys.platform == "darwin":
-            executable = _resolve_executable("open")
-            cmd = [executable, "-R", str(resolved)]
+            if '"' in resolved_str:
+                return False
+            system_root = os.environ.get("SYSTEMROOT", "").strip() or r"C:\Windows"
+            explorer_exe = Path(system_root) / "explorer.exe"
+            if explorer_exe.is_file():
+                explorer_str = str(explorer_exe)
+                if '"' in explorer_str:
+                    return False
+                # 直接构造单条命令串，避免 list2cmdline 给 /select, 整段加引号导致带空格路径失效。
+                cmd_str = f'"{explorer_str}" /select,"{resolved_str}"'
+                subprocess.Popen(cmd_str, shell=False)  # noqa: S603
+                return True
+            startfile = getattr(os, "startfile", None)
+            if startfile is None:
+                return False
+            startfile(str(resolved.parent))
+            return True
+
+        if sys.platform == "darwin":
+            open_exe = Path("/usr/bin/open")
+            executable = str(open_exe) if open_exe.is_file() else "open"
+            cmd = [executable, "-R", resolved_str]
         else:
-            executable = _resolve_executable("xdg-open")
+            executable = next(
+                (
+                    str(candidate)
+                    for candidate in (Path("/usr/bin/xdg-open"), Path("/bin/xdg-open"))
+                    if candidate.is_file()
+                ),
+                "/usr/bin/xdg-open",
+            )
             cmd = [executable, str(resolved.parent)]
         # 仅调用系统文件管理器定位已生成的本地文件，命令与参数均无 shell 注入。
-        subprocess.Popen(cmd)  # noqa: S603
+        subprocess.Popen(cmd, shell=False)  # noqa: S603
         return True
     except Exception:  # noqa: BLE001 - 文件管理器拉起失败绝不中断诊断包导出
         return False
@@ -410,11 +433,26 @@ def _summarize_detail(detail: Any, max_chars: int = 160) -> str:
     return text
 
 
+def _normalize_timeline_ts(raw_ts: Any) -> str | None:
+    if not isinstance(raw_ts, str):
+        return None
+    match = _TIMELINE_TS_RE.match(raw_ts.strip())
+    if not match:
+        return None
+    normalized = f"{match.group(1)} {match.group(2)}"
+    try:
+        dt.datetime.strptime(normalized, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+    return normalized
+
+
 def _build_timeline_text(
     ordered_logs: list[tuple[str, bytes]],
     ordered_actions: list[tuple[str, bytes]],
     *,
     secrets_tuple: tuple[str, ...],
+    actions_truncated: bool = False,
 ) -> str:
     """合并操作日志与运行日志中的告警/失败条目，按时间正序输出最近 200 条可读时间线。"""
     events: list[tuple[str, int, str]] = []
@@ -432,12 +470,9 @@ def _build_timeline_text(
                 continue
             if not isinstance(item, dict):
                 continue
-            raw_ts = str(item.get("ts") or "").strip()
-            ts_norm = (
-                raw_ts[:19].replace("T", " ")
-                if len(raw_ts) >= 19 and raw_ts[10:11] in ("T", " ")
-                else raw_ts
-            )
+            ts_norm = _normalize_timeline_ts(item.get("ts"))
+            if ts_norm is None:
+                continue
             source = str(item.get("source") or "ui")
             status = str(item.get("status") or "ok")
             action = str(item.get("action") or "")
@@ -491,12 +526,13 @@ def _build_timeline_text(
                     current_body.append(stripped)
         _flush_log_event()
 
+    header = _TIMELINE_ACTIONS_TRUNCATED_NOTE if actions_truncated else ""
     if not events:
-        return _TIMELINE_EMPTY_TEXT
+        return header + _TIMELINE_EMPTY_TEXT
 
     events.sort(key=lambda item: (item[0], item[1]))
     recent_events = events[-_TIMELINE_MAX_ENTRIES:]
-    timeline = "\n".join(line for _, _, line in recent_events) + "\n"
+    timeline = header + "\n".join(line for _, _, line in recent_events) + "\n"
     return redact_text(timeline, extra_secrets=secrets_tuple)
 
 
@@ -553,33 +589,37 @@ def export_diagnostic_zip(
     effective_max_days = max(0, int(max_days))
     effective_max_bytes = max(0, int(max_bytes))
 
+    from mskit.actionlog import ACTION_LOG_FILE_RE
+
     selected_logs = _select_recent_dated_files(source_log_dir, _LOG_FILE_RE, effective_max_days)
     selected_actions = _select_recent_dated_files(
-        source_action_dir, _ACTION_LOG_FILE_RE, effective_max_days
+        source_action_dir, ACTION_LOG_FILE_RE, effective_max_days
     )
 
     partially_truncated: list[str] = []
     omitted_files: list[str] = []
     read_errors: list[str] = []
-    remaining = effective_max_bytes
-    remaining_read_bytes = effective_max_bytes
+    action_reserve = effective_max_bytes // 4 if (selected_logs and selected_actions) else 0
+    logs_budget = effective_max_bytes - action_reserve
 
-    included_logs, logs_truncated, remaining, remaining_read_bytes = _collect_redacted_files(
+    included_logs, logs_truncated, logs_rem, logs_rem_read = _collect_redacted_files(
         selected_logs,
         arc_prefix="logs",
         secrets_tuple=secrets_tuple,
-        remaining=remaining,
-        remaining_read_bytes=remaining_read_bytes,
+        remaining=logs_budget,
+        remaining_read_bytes=logs_budget,
         partially_truncated=partially_truncated,
         omitted_files=omitted_files,
         read_errors=read_errors,
     )
-    included_actions, actions_truncated, remaining, remaining_read_bytes = _collect_redacted_files(
+    actions_budget = action_reserve + logs_rem
+    actions_read_budget = action_reserve + logs_rem_read
+    included_actions, actions_truncated, _, _ = _collect_redacted_files(
         selected_actions,
         arc_prefix="actions",
         secrets_tuple=secrets_tuple,
-        remaining=remaining,
-        remaining_read_bytes=remaining_read_bytes,
+        remaining=actions_budget,
+        remaining_read_bytes=actions_read_budget,
         partially_truncated=partially_truncated,
         omitted_files=omitted_files,
         read_errors=read_errors,
@@ -596,6 +636,7 @@ def export_diagnostic_zip(
         ordered_logs,
         ordered_actions,
         secrets_tuple=secrets_tuple,
+        actions_truncated=actions_truncated,
     ).encode("utf-8")
 
     env_info = collect_env_info(

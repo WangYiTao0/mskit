@@ -4,6 +4,10 @@
 
 ## [0.2.0] - 2026-12-10
 
+### 行为变更
+
+- **`export_diagnostic_zip()` 默认落点变更（`mskit.diag`）**：未显式传入 `output_path` 时的默认落点由 `data_dir() / "diag"` 变更为用户桌面（桌面不可用或不可写时仍自动降级回 `data_dir() / "diag"`；显式传入 `output_path` 时行为不变）。
+
 ### 新增能力
 
 - **真实桌面目录解析（`mskit.paths`）**：新增 `desktop_dir()`，Windows 优先调用 `SHGetKnownFolderPath(FOLDERID_Desktop)` 兼容 OneDrive 重定向桌面，macOS/Linux 返回 `~/Desktop`，目录不可用时返回 `None` 且绝不抛异常。

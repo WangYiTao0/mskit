@@ -134,6 +134,10 @@ def test_desktop_dir_windows_prefers_known_folder_and_frees_memory(monkeypatch, 
 
     assert paths_mod.desktop_dir() == onedrive_desktop
     assert freed == [0x123456]
+    assert len(fake_shgetknownfolderpath.argtypes) == 4
+    assert fake_shgetknownfolderpath.restype is ctypes.c_int32
+    assert fake_cotaskmemfree.argtypes == [ctypes.c_void_p]
+    assert fake_cotaskmemfree.restype is None
 
 
 def test_desktop_dir_windows_falls_back_to_home_desktop_on_api_failure(monkeypatch, tmp_path: Path):

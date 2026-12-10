@@ -549,15 +549,11 @@ def test_reveal_in_file_manager_blocks_headless_and_test_envs(monkeypatch, tmp_p
 
 
 @pytest.mark.parametrize(
-    ("platform_name", "expected_arg"),
-    [
-        ("win32", "/select,"),
-        ("darwin", "-R"),
-        ("linux", None),
-    ],
+    "platform_name",
+    ["win32", "darwin", "linux"],
 )
 def test_reveal_in_file_manager_platform_branches(
-    monkeypatch, tmp_path: Path, platform_name: str, expected_arg: str | None
+    monkeypatch, tmp_path: Path, platform_name: str
 ):
     target = tmp_path / "diag.zip"
     target.write_bytes(b"zip")
@@ -566,19 +562,82 @@ def test_reveal_in_file_manager_platform_branches(
     monkeypatch.delenv("APP_SMOKE", raising=False)
     monkeypatch.setattr(sys, "platform", platform_name)
 
-    launched: list[list[str]] = []
-    monkeypatch.setattr(subprocess, "Popen", launched.append)
+    fake_explorer: Path | None = None
+    if platform_name == "win32":
+        fake_win = tmp_path / "Windows"
+        fake_win.mkdir()
+        fake_explorer = fake_win / "explorer.exe"
+        fake_explorer.write_bytes(b"exe")
+        monkeypatch.setenv("SYSTEMROOT", str(fake_win))
+
+    launched: list[tuple[object, dict[str, object]]] = []
+
+    def fake_popen(cmd, **kwargs):
+        launched.append((cmd, kwargs))
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
 
     assert reveal_in_file_manager(target) is True
     assert len(launched) == 1
-    cmd = launched[0]
+    cmd, kwargs = launched[0]
+    assert kwargs.get("shell") is False
     if platform_name == "win32":
-        assert cmd[1] == f"/select,{target.resolve()}"
+        assert cmd == f'"{fake_explorer}" /select,"{target.resolve()}"'
     elif platform_name == "darwin":
+        assert isinstance(cmd, list)
+        assert cmd[0] in ("/usr/bin/open", "open")
         assert cmd[1] == "-R"
         assert cmd[2] == str(target.resolve())
     else:
+        assert isinstance(cmd, list)
+        assert cmd[0] in ("/usr/bin/xdg-open", "/bin/xdg-open")
         assert cmd[1] == str(target.resolve().parent)
+
+
+def test_reveal_in_file_manager_windows_quotes_spaces_ignores_cwd_and_falls_back(
+    monkeypatch, tmp_path: Path
+):
+    space_dir = tmp_path / "My Folder With Spaces"
+    space_dir.mkdir()
+    target = space_dir / "diag report.zip"
+    target.write_bytes(b"zip")
+
+    # 在当前工作目录放置同名恶意 explorer.exe，确保不会被优先命中
+    decoy_cwd = tmp_path / "cwd"
+    decoy_cwd.mkdir()
+    (decoy_cwd / "explorer.exe").write_bytes(b"decoy")
+    monkeypatch.chdir(decoy_cwd)
+
+    fake_win = tmp_path / "WinRoot"
+    fake_win.mkdir()
+    real_explorer = fake_win / "explorer.exe"
+    real_explorer.write_bytes(b"real")
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("MSLAUNCHPAD_SCHEDULED", raising=False)
+    monkeypatch.delenv("APP_SMOKE", raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("SYSTEMROOT", str(fake_win))
+
+    launched: list[tuple[object, dict[str, object]]] = []
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: launched.append((cmd, kw)))
+
+    assert reveal_in_file_manager(target) is True
+    assert launched == [(f'"{real_explorer}" /select,"{target.resolve()}"', {"shell": False})]
+
+    # explorer.exe 不存在时回退到 os.startfile(parent)
+    real_explorer.unlink()
+    started: list[str] = []
+    monkeypatch.setattr(diag_mod.os, "startfile", started.append, raising=False)
+    assert reveal_in_file_manager(target) is True
+    assert started == [str(target.resolve().parent)]
+
+    # 含双引号的路径直接拒绝，不拉起任何进程
+    launched.clear()
+    started.clear()
+    assert reveal_in_file_manager(tmp_path / 'bad"name.zip') is False
+    assert launched == []
+    assert started == []
 
 
 def test_reveal_in_file_manager_returns_false_on_popen_error(monkeypatch, tmp_path: Path):
@@ -588,7 +647,7 @@ def test_reveal_in_file_manager_returns_false_on_popen_error(monkeypatch, tmp_pa
     monkeypatch.delenv("MSLAUNCHPAD_SCHEDULED", raising=False)
     monkeypatch.delenv("APP_SMOKE", raising=False)
 
-    def _boom(cmd):
+    def _boom(cmd, **kwargs):
         raise OSError("cannot launch")
 
     monkeypatch.setattr(subprocess, "Popen", _boom)
@@ -729,3 +788,74 @@ def test_export_diagnostic_zip_timeline_caps_at_200_and_supports_separate_action
         assert len(lines) == 200
         assert "step_050" in lines[0]
         assert "step_249" in lines[-1]
+
+
+def test_export_diagnostic_zip_bad_timestamps_do_not_crowd_out_timeline(tmp_path: Path):
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    action_file = log_dir / "actions-2026-12-08.jsonl"
+
+    base = dt.datetime(2026, 12, 8, 8, 0, 0)
+    raw_lines = [
+        json.dumps(
+            {
+                "ts": (base + dt.timedelta(seconds=i)).strftime("%Y-%m-%dT%H:%M:%S+08:00"),
+                "source": "ui",
+                "action": f"valid_{i:03d}",
+                "status": "ok",
+            },
+            ensure_ascii=False,
+        )
+        for i in range(200)
+    ]
+    # 注入字典序排在正常年份之后的坏时间戳，确保不会把正常记录挤出 200 条窗口
+    for bad_ts in ("zzz-corrupt-ts", "9999-99-99T99:99:99", "not-a-date", "", None):
+        raw_lines.append(
+            json.dumps(
+                {"ts": bad_ts, "source": "ui", "action": "bad_entry", "status": "ok"},
+                ensure_ascii=False,
+            )
+        )
+    action_file.write_text("\n".join(raw_lines) + "\n", encoding="utf-8")
+
+    out_zip = tmp_path / "bad_ts.zip"
+    export_diagnostic_zip(out_zip, app_id="demo", app_version="0.2.0", log_dir=log_dir)
+
+    with zipfile.ZipFile(out_zip) as zf:
+        lines = [line for line in zf.read("timeline.txt").decode("utf-8").splitlines() if line]
+        assert len(lines) == 200
+        assert "valid_000" in lines[0]
+        assert "valid_199" in lines[-1]
+        assert all("bad_entry" not in line for line in lines)
+
+
+def test_export_diagnostic_zip_reserves_action_budget_and_notes_truncation(tmp_path: Path):
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    # 运行日志远超总预算，验证操作日志仍有预留预算
+    (log_dir / "2026-12-08.log").write_text("2026-12-08 09:00:00 [信息]\n    " + "A" * 4000 + "\n", encoding="utf-8")
+    al = ActionLog(log_dir=log_dir, clock=lambda: dt.datetime(2026, 12, 8, 9, 1, 0))
+    al.record("click_sync", target="btn-sync")
+
+    out_zip = tmp_path / "reserved.zip"
+    result = export_diagnostic_zip(
+        out_zip, app_id="demo", app_version="0.2.0", log_dir=log_dir, max_bytes=1200
+    )
+    assert result.truncated is True
+    with zipfile.ZipFile(out_zip) as zf:
+        summary = json.loads(zf.read("summary.json").decode("utf-8"))
+        assert summary["action_files"] == ["actions/actions-2026-12-08.jsonl"]
+        timeline = zf.read("timeline.txt").decode("utf-8")
+        assert "click_sync" in timeline
+        assert "部分或全部操作日志因体积上限被裁剪" not in timeline
+
+    # 操作日志本身也超预留预算时，timeline.txt 顶部明确标注裁剪提示
+    for idx in range(20):
+        al.record(f"bulk_action_{idx:02d}", detail="D" * 80)
+    out_zip_trunc = tmp_path / "reserved_trunc.zip"
+    export_diagnostic_zip(
+        out_zip_trunc, app_id="demo", app_version="0.2.0", log_dir=log_dir, max_bytes=800
+    )
+    with zipfile.ZipFile(out_zip_trunc) as zf:
+        timeline = zf.read("timeline.txt").decode("utf-8")
+        assert timeline.splitlines()[0].startswith("[提示] 部分或全部操作日志因体积上限被裁剪")
