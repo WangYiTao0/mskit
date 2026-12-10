@@ -55,6 +55,7 @@ def test_wheel_contains_mskit_and_has_zero_runtime_dependencies(wheel: Path):
             "mskit/paths.py",
             "mskit/single_instance.py",
             "mskit/runlog.py",
+            "mskit/actionlog.py",
             "mskit/diag.py",
             "mskit/crash.py",
         }

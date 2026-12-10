@@ -14,6 +14,8 @@ import json
 import os
 import platform as std_platform
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import zipfile
@@ -22,13 +24,15 @@ from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import Any
 
-from mskit.paths import data_dir, logs_dir
+from mskit.paths import data_dir, desktop_dir, logs_dir
 
 __all__ = [
     "DiagnosticResult",
     "collect_env_info",
+    "default_diagnostic_zip_path",
     "export_diagnostic_zip",
     "redact_text",
+    "reveal_in_file_manager",
 ]
 
 # 用户名允许空格和内部单引号；末尾单引号属于路径外的引号。
@@ -45,8 +49,13 @@ _WIN_HOME_FS_RE = re.compile(rf"(?i)[A-Za-z]:/(?:Users)/{_HOME_TAIL}")
 _POSIX_HOME_RE = re.compile(rf"(?<![A-Za-z0-9_.-])/(?:Users|home)/{_HOME_TAIL}")
 
 _LOG_FILE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.log\Z")
+_ACTION_LOG_FILE_RE = re.compile(r"^actions-(\d{4}-\d{2}-\d{2})\.jsonl\Z")
+_RUNLOG_WARN_ERR_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) \[(告警|失败)\](?: (.*))?$")
+_RUNLOG_ANY_HEADER_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[.+?\]")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _TRUNCATION_BANNER = "[已按大小上限裁剪，仅保留本文件最新末尾内容]\n".encode("utf-8")
+_TIMELINE_MAX_ENTRIES = 200
+_TIMELINE_EMPTY_TEXT = "暂无操作记录或告警/失败日志。\n"
 
 
 @dataclass(slots=True)
@@ -58,6 +67,7 @@ class DiagnosticResult:
     redacted: bool
     truncated: bool
     size_bytes: int
+    revealed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -66,6 +76,7 @@ class DiagnosticResult:
             "redacted": self.redacted,
             "truncated": self.truncated,
             "size_bytes": self.size_bytes,
+            "revealed": self.revealed,
         }
 
 
@@ -203,8 +214,10 @@ def collect_env_info(
     return info
 
 
-def _select_recent_log_files(directory: Path, max_days: int) -> list[Path]:
-    """按日期倒序选出最近 ``max_days`` 份符合 ``YYYY-MM-DD.log`` 命名的常规日志文件。"""
+def _select_recent_dated_files(
+    directory: Path, pattern: re.Pattern[str], max_days: int
+) -> list[Path]:
+    """按日期倒序选出最近 ``max_days`` 份匹配 ``pattern`` 的常规文件。"""
     if max_days <= 0:
         return []
     try:
@@ -214,7 +227,7 @@ def _select_recent_log_files(directory: Path, max_days: int) -> list[Path]:
 
     dated: list[tuple[dt.date, Path]] = []
     for entry in entries:
-        match = _LOG_FILE_RE.match(entry.name)
+        match = pattern.match(entry.name)
         if not match:
             continue
         try:
@@ -246,54 +259,106 @@ def _valid_utf8_tail(data: bytes, budget: int) -> bytes:
     return chunk[idx:]
 
 
-def _default_zip_path(app_id: str) -> Path:
-    safe_id = _SAFE_NAME_RE.sub("_", str(app_id).strip()).strip("._-") or "app"
-    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    return data_dir() / "diag" / f"{safe_id}-diag-{stamp}.zip"
+def _unique_zip_path(directory: Path, stem: str) -> Path:
+    """在目标目录生成不与现有文件重名的 zip 路径，冲突时自动追加 ``-2``、``-3``。"""
+    candidate = directory / f"{stem}.zip"
+    if not candidate.exists():
+        return candidate
+    suffix = 2
+    while True:
+        candidate = directory / f"{stem}-{suffix}.zip"
+        if not candidate.exists():
+            return candidate
+        suffix += 1
 
 
-def export_diagnostic_zip(
-    output_path: str | Path | None = None,
-    *,
+def default_diagnostic_zip_path(
     app_id: str,
-    app_version: str,
-    log_dir: str | Path | None = None,
-    max_days: int = 7,
-    max_bytes: int = 5 * 1024 * 1024,
-    extra_info: dict[str, Any] | None = None,
-    extra_secrets: Iterable[str] = (),
-) -> DiagnosticResult:
-    """生成脱敏诊断 zip 包，内含 ``summary.json`` 与脱敏后的 ``logs/<YYYY-MM-DD>.log``。
+    *,
+    fallback_dir: str | Path | None = None,
+    now: dt.datetime | None = None,
+) -> Path:
+    """生成诊断包默认落盘路径：优先放用户桌面，桌面不可用时退回 ``diag`` 目录。
 
-    - 若 ``log_dir`` 不存在或为空，仍正常生成含 ``summary.json`` 的诊断包；
-    - 若日志总大小超出 ``max_bytes``，优先保留最新日志并在 ``summary.json`` 说明裁剪情况。
+    文件名格式为 ``<safe_id>-diag-YYYYMMDD-HHMMSS.zip``，同目录重名时自动追加
+    ``-2``、``-3`` 防止覆盖。
     """
-    secrets_tuple = tuple(extra_secrets)
-    target_path = Path(output_path) if output_path is not None else _default_zip_path(app_id)
+    safe_id = _SAFE_NAME_RE.sub("_", str(app_id).strip()).strip("._-") or "app"
+    moment = now if now is not None else dt.datetime.now()
+    stamp = moment.strftime("%Y%m%d-%H%M%S")
+    stem = f"{safe_id}-diag-{stamp}"
 
-    source_log_dir = Path(log_dir) if log_dir is not None else logs_dir()
-    effective_max_days = max(0, int(max_days))
-    effective_max_bytes = max(0, int(max_bytes))
+    desktop = desktop_dir()
+    if desktop is not None:
+        target_dir = desktop
+    else:
+        base = Path(fallback_dir) if fallback_dir else data_dir()
+        target_dir = base / "diag"
+    return _unique_zip_path(target_dir, stem)
 
-    selected_logs = _select_recent_log_files(source_log_dir, effective_max_days)
 
-    included_logs: list[tuple[str, bytes]] = []
-    partially_truncated: list[str] = []
-    omitted_files: list[str] = []
-    read_errors: list[str] = []
+def _resolve_executable(name: str) -> str:
+    try:
+        return shutil.which(name) or name
+    except Exception:  # noqa: BLE001 - 跨平台测试模拟或异常环境时退回命令名
+        return name
+
+
+def reveal_in_file_manager(path: str | Path, *, allow_ui: bool = True) -> bool:
+    """在系统文件管理器中高亮选中目标文件；无头/测试环境或异常时静默返回 ``False``。"""
+    if not allow_ui:
+        return False
+    if (
+        os.environ.get("MSLAUNCHPAD_SCHEDULED", "").strip() == "1"
+        or os.environ.get("APP_SMOKE", "").strip() == "1"
+        or bool(os.environ.get("PYTEST_CURRENT_TEST", "").strip())
+    ):
+        return False
+
+    try:
+        resolved = Path(path).resolve()
+        if sys.platform == "win32":
+            executable = _resolve_executable("explorer")
+            cmd = [executable, f"/select,{resolved}"]
+        elif sys.platform == "darwin":
+            executable = _resolve_executable("open")
+            cmd = [executable, "-R", str(resolved)]
+        else:
+            executable = _resolve_executable("xdg-open")
+            cmd = [executable, str(resolved.parent)]
+        # 仅调用系统文件管理器定位已生成的本地文件，命令与参数均无 shell 注入。
+        subprocess.Popen(cmd)  # noqa: S603
+        return True
+    except Exception:  # noqa: BLE001 - 文件管理器拉起失败绝不中断诊断包导出
+        return False
+
+
+def _collect_redacted_files(
+    selected_paths: list[Path],
+    *,
+    arc_prefix: str,
+    secrets_tuple: tuple[str, ...],
+    remaining: int,
+    remaining_read_bytes: int,
+    partially_truncated: list[str],
+    omitted_files: list[str],
+    read_errors: list[str],
+) -> tuple[list[tuple[str, bytes]], bool, int, int]:
+    """在字节预算内按序读取、脱敏并裁剪一组日志文件。"""
+    included: list[tuple[str, bytes]] = []
     truncated = False
-    remaining = effective_max_bytes
-    remaining_read_bytes = effective_max_bytes
 
-    for index, log_path in enumerate(selected_logs):
-        arcname = f"logs/{log_path.name}"
+    for index, file_path in enumerate(selected_paths):
+        arcname = f"{arc_prefix}/{file_path.name}"
         if remaining <= 0 or remaining_read_bytes <= 0:
             truncated = True
-            omitted_files.extend(f"logs/{path.name}" for path in selected_logs[index:])
+            omitted_files.extend(
+                f"{arc_prefix}/{path.name}" for path in selected_paths[index:]
+            )
             break
         try:
-            # 限制输入读取量；日志在读取期间增长也不会超本次预算。
-            with log_path.open("rb") as stream:
+            # 限制输入读取量；文件在读取期间增长也不会超本次预算。
+            with file_path.open("rb") as stream:
                 size = stream.seek(0, os.SEEK_END)
                 offset = max(0, size - remaining_read_bytes)
                 stream.seek(offset)
@@ -313,7 +378,7 @@ def export_diagnostic_zip(
         raw_text = raw_bytes.decode("utf-8", errors="replace")
         redacted_bytes = redact_text(raw_text, extra_secrets=secrets_tuple).encode("utf-8")
         if not source_truncated and len(redacted_bytes) <= remaining:
-            included_logs.append((arcname, redacted_bytes))
+            included.append((arcname, redacted_bytes))
             remaining -= len(redacted_bytes)
             continue
 
@@ -324,15 +389,214 @@ def export_diagnostic_zip(
         else:
             payload = _valid_utf8_tail(redacted_bytes, remaining)
         if payload:
-            included_logs.append((arcname, payload))
+            included.append((arcname, payload))
             partially_truncated.append(arcname)
         else:
             omitted_files.append(arcname)
         remaining = 0
 
+    return included, truncated, remaining, remaining_read_bytes
+
+
+def _summarize_detail(detail: Any, max_chars: int = 160) -> str:
+    if detail is None:
+        return ""
+    if isinstance(detail, str):
+        text = " ".join(detail.splitlines()).strip()
+    else:
+        text = json.dumps(detail, ensure_ascii=False, separators=(",", ":"))
+    if len(text) > max_chars:
+        return text[: max_chars - 1] + "…"
+    return text
+
+
+def _build_timeline_text(
+    ordered_logs: list[tuple[str, bytes]],
+    ordered_actions: list[tuple[str, bytes]],
+    *,
+    secrets_tuple: tuple[str, ...],
+) -> str:
+    """合并操作日志与运行日志中的告警/失败条目，按时间正序输出最近 200 条可读时间线。"""
+    events: list[tuple[str, int, str]] = []
+    seq = 0
+
+    for _, payload in ordered_actions:
+        text = payload.decode("utf-8", errors="replace")
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(item, dict):
+                continue
+            raw_ts = str(item.get("ts") or "").strip()
+            ts_norm = (
+                raw_ts[:19].replace("T", " ")
+                if len(raw_ts) >= 19 and raw_ts[10:11] in ("T", " ")
+                else raw_ts
+            )
+            source = str(item.get("source") or "ui")
+            status = str(item.get("status") or "ok")
+            action = str(item.get("action") or "")
+            target = str(item.get("target") or "")
+            duration_ms = item.get("duration_ms")
+            detail_text = _summarize_detail(item.get("detail"))
+
+            parts = [f"{ts_norm} [操作][{source}][{status}] {action}".rstrip()]
+            if target:
+                parts.append(f"-> {target}")
+            if duration_ms is not None and not isinstance(duration_ms, bool):
+                parts.append(f"({duration_ms}ms)")
+            if detail_text:
+                parts.append(f"| {detail_text}")
+            events.append((ts_norm, seq, " ".join(parts)))
+            seq += 1
+
+    for _, payload in ordered_logs:
+        text = payload.decode("utf-8", errors="replace")
+        current_ts: str | None = None
+        current_prefix: str = ""
+        current_body: list[str] = []
+
+        def _flush_log_event() -> None:
+            nonlocal seq, current_ts, current_prefix, current_body
+            if current_ts is None:
+                return
+            summary_body = _summarize_detail(" ".join(current_body), max_chars=200)
+            rendered = f"{current_prefix}: {summary_body}" if summary_body else current_prefix
+            events.append((current_ts, seq, rendered))
+            seq += 1
+            current_ts = None
+            current_prefix = ""
+            current_body = []
+
+        for raw_line in text.splitlines():
+            line = raw_line.rstrip("\r")
+            match = _RUNLOG_WARN_ERR_RE.match(line)
+            if match:
+                _flush_log_event()
+                date_str, time_str, label, run_name = match.groups()
+                current_ts = f"{date_str} {time_str}"
+                run_suffix = f" {run_name.strip()}" if run_name and run_name.strip() else ""
+                current_prefix = f"{current_ts} [日志][{label}]{run_suffix}"
+                current_body = []
+            elif _RUNLOG_ANY_HEADER_RE.match(line):
+                _flush_log_event()
+            elif current_ts is not None and line.startswith("    "):
+                stripped = line[4:].strip()
+                if stripped:
+                    current_body.append(stripped)
+        _flush_log_event()
+
+    if not events:
+        return _TIMELINE_EMPTY_TEXT
+
+    events.sort(key=lambda item: (item[0], item[1]))
+    recent_events = events[-_TIMELINE_MAX_ENTRIES:]
+    timeline = "\n".join(line for _, _, line in recent_events) + "\n"
+    return redact_text(timeline, extra_secrets=secrets_tuple)
+
+
+def _write_zip_atomic(target_path: Path, entries: list[tuple[str, bytes]]) -> int:
+    """以临时文件 + 原子替换的方式写出 zip 归档，返回最终文件字节数。"""
+    temporary_path: Path | None = None
+    try:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=target_path.parent,
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+        with zipfile.ZipFile(temporary_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for arcname, payload in entries:
+                zf.writestr(arcname, payload)
+        size_bytes = temporary_path.stat().st_size
+        os.replace(temporary_path, target_path)
+        return size_bytes
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+def export_diagnostic_zip(
+    output_path: str | Path | None = None,
+    *,
+    app_id: str,
+    app_version: str,
+    log_dir: str | Path | None = None,
+    action_log_dir: str | Path | None = None,
+    max_days: int = 7,
+    max_bytes: int = 5 * 1024 * 1024,
+    extra_info: dict[str, Any] | None = None,
+    extra_secrets: Iterable[str] = (),
+    reveal: bool = False,
+) -> DiagnosticResult:
+    """生成脱敏诊断 zip 包，内含 ``summary.json``、``timeline.txt``、运行日志与操作日志。
+
+    - 未显式传入 ``output_path`` 时默认落到用户桌面（失败时自动降级到 ``data_dir() / "diag"``）；
+    - 若 ``log_dir`` 或 ``action_log_dir`` 不存在或为空，仍正常生成诊断包；
+    - 若日志总大小超出 ``max_bytes``，优先保留最新日志并在 ``summary.json`` 说明裁剪情况；
+    - 传入 ``reveal=True`` 时尽力在系统文件管理器中高亮选中生成的诊断包（无头/测试环境不弹窗）。
+    """
+    secrets_tuple = tuple(extra_secrets)
+    target_path = (
+        Path(output_path) if output_path is not None else default_diagnostic_zip_path(app_id)
+    )
+
+    source_log_dir = Path(log_dir) if log_dir is not None else logs_dir()
+    source_action_dir = Path(action_log_dir) if action_log_dir is not None else source_log_dir
+    effective_max_days = max(0, int(max_days))
+    effective_max_bytes = max(0, int(max_bytes))
+
+    selected_logs = _select_recent_dated_files(source_log_dir, _LOG_FILE_RE, effective_max_days)
+    selected_actions = _select_recent_dated_files(
+        source_action_dir, _ACTION_LOG_FILE_RE, effective_max_days
+    )
+
+    partially_truncated: list[str] = []
+    omitted_files: list[str] = []
+    read_errors: list[str] = []
+    remaining = effective_max_bytes
+    remaining_read_bytes = effective_max_bytes
+
+    included_logs, logs_truncated, remaining, remaining_read_bytes = _collect_redacted_files(
+        selected_logs,
+        arc_prefix="logs",
+        secrets_tuple=secrets_tuple,
+        remaining=remaining,
+        remaining_read_bytes=remaining_read_bytes,
+        partially_truncated=partially_truncated,
+        omitted_files=omitted_files,
+        read_errors=read_errors,
+    )
+    included_actions, actions_truncated, remaining, remaining_read_bytes = _collect_redacted_files(
+        selected_actions,
+        arc_prefix="actions",
+        secrets_tuple=secrets_tuple,
+        remaining=remaining,
+        remaining_read_bytes=remaining_read_bytes,
+        partially_truncated=partially_truncated,
+        omitted_files=omitted_files,
+        read_errors=read_errors,
+    )
+    truncated = logs_truncated or actions_truncated
+
     # 选材时按新到旧优先，落盘进 zip 按日期正序排列便于维护者阅读。
     ordered_logs = sorted(included_logs, key=lambda item: item[0])
+    ordered_actions = sorted(included_actions, key=lambda item: item[0])
     log_names = [arcname for arcname, _ in ordered_logs]
+    action_names = [arcname for arcname, _ in ordered_actions]
+
+    timeline_bytes = _build_timeline_text(
+        ordered_logs,
+        ordered_actions,
+        secrets_tuple=secrets_tuple,
+    ).encode("utf-8")
 
     env_info = collect_env_info(
         app_id=app_id,
@@ -352,36 +616,41 @@ def export_diagnostic_zip(
             else ""
         ),
         "log_files": log_names,
+        "action_files": action_names,
         "partially_truncated_files": sorted(partially_truncated),
         "omitted_files": sorted(omitted_files),
         "read_errors": sorted(read_errors),
-        "files": ["summary.json", *log_names],
+        "files": ["summary.json", "timeline.txt", *log_names, *action_names],
     }
     summary_bytes = json.dumps(summary, ensure_ascii=False, indent=2).encode("utf-8")
 
-    temporary_path: Path | None = None
-    try:
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            dir=target_path.parent, prefix=f".{target_path.name}.", suffix=".tmp", delete=False
-        ) as temporary:
-            temporary_path = Path(temporary.name)
-        with zipfile.ZipFile(temporary_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("summary.json", summary_bytes)
-            for arcname, payload in ordered_logs:
-                zf.writestr(arcname, payload)
-        size_bytes = temporary_path.stat().st_size
-        os.replace(temporary_path, target_path)
-    except Exception as exc:
-        raise OSError("诊断包导出失败，请检查目标目录权限和磁盘空间。") from exc
-    finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+    zip_entries: list[tuple[str, bytes]] = [
+        ("summary.json", summary_bytes),
+        ("timeline.txt", timeline_bytes),
+        *ordered_logs,
+        *ordered_actions,
+    ]
 
+    final_path = target_path
+    try:
+        size_bytes = _write_zip_atomic(final_path, zip_entries)
+    except Exception as exc:
+        fallback_diag_dir = data_dir() / "diag"
+        if output_path is None and final_path.parent != fallback_diag_dir:
+            final_path = _unique_zip_path(fallback_diag_dir, target_path.stem)
+            try:
+                size_bytes = _write_zip_atomic(final_path, zip_entries)
+            except Exception as fallback_exc:
+                raise OSError("诊断包导出失败，请检查目标目录权限和磁盘空间。") from fallback_exc
+        else:
+            raise OSError("诊断包导出失败，请检查目标目录权限和磁盘空间。") from exc
+
+    revealed = reveal_in_file_manager(final_path) if reveal else False
     return DiagnosticResult(
-        zip_path=target_path,
+        zip_path=final_path,
         log_files=log_names,
         redacted=True,
         truncated=truncated,
         size_bytes=size_bytes,
+        revealed=revealed,
     )

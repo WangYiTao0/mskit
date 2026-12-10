@@ -1,16 +1,29 @@
 """mskit.diag 测试：路径与用户名脱敏、环境采集、诊断 zip 打包与大小裁剪。"""
 from __future__ import annotations
 
+import datetime as dt
 import getpass
 import importlib.metadata
 import json
+import subprocess
+import sys
 import zipfile
-
-import pytest
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from mskit.diag import DiagnosticResult, collect_env_info, export_diagnostic_zip, redact_text
+import pytest
+
+import mskit.diag as diag_mod
+from mskit.actionlog import ActionLog
+from mskit.diag import (
+    DiagnosticResult,
+    collect_env_info,
+    default_diagnostic_zip_path,
+    export_diagnostic_zip,
+    redact_text,
+    reveal_in_file_manager,
+)
 from mskit.paths import DATA_DIR_ENV
+from mskit.runlog import RunLog
 
 
 def test_redact_text_masks_paths_usernames_and_extra_secrets(monkeypatch):
@@ -137,6 +150,7 @@ def test_export_diagnostic_zip_redacts_chinese_logs_and_respects_max_days(
         names = zf.namelist()
         assert names == [
             "summary.json",
+            "timeline.txt",
             "logs/2026-12-06.log",
             "logs/2026-12-07.log",
             "logs/2026-12-08.log",
@@ -145,6 +159,8 @@ def test_export_diagnostic_zip_redacts_chinese_logs_and_respects_max_days(
         assert summary["env"]["app_id"] == "pqpr"
         assert summary["env"]["extra"]["operator"] == "<USER>"
         assert summary["truncated"] is False
+        assert summary["action_files"] == []
+        assert summary["files"] == names
 
         latest_log = zf.read("logs/2026-12-08.log").decode("utf-8")
         assert "David.Wang3" not in latest_log
@@ -193,6 +209,7 @@ def test_export_diagnostic_zip_succeeds_without_log_dir_and_uses_default_output_
     monkeypatch, tmp_path: Path
 ):
     monkeypatch.setenv(DATA_DIR_ENV, str(tmp_path / "appdata"))
+    monkeypatch.setattr(diag_mod, "desktop_dir", lambda: None)
 
     result = export_diagnostic_zip(
         app_id="demo-tool",
@@ -205,11 +222,15 @@ def test_export_diagnostic_zip_succeeds_without_log_dir_and_uses_default_output_
     assert result.zip_path.name.startswith("demo-tool-diag-")
     assert result.log_files == []
     assert result.truncated is False
+    assert result.revealed is False
+    assert result.to_dict()["revealed"] is False
 
     with zipfile.ZipFile(result.zip_path) as zf:
-        assert zf.namelist() == ["summary.json"]
+        assert zf.namelist() == ["summary.json", "timeline.txt"]
         summary = json.loads(zf.read("summary.json").decode("utf-8"))
         assert summary["log_files"] == []
+        assert summary["action_files"] == []
+        assert "暂无操作记录" in zf.read("timeline.txt").decode("utf-8")
 
 
 def test_redact_text_handles_json_escaped_paths_and_custom_home(monkeypatch):
@@ -366,7 +387,7 @@ def test_atomic_zip_success_replaces_existing_target(tmp_path):
     target.write_bytes(b"old")
     export_diagnostic_zip(target, app_id="demo", app_version="1", log_dir=tmp_path)
     with zipfile.ZipFile(target) as archive:
-        assert archive.namelist() == ["summary.json"]
+        assert archive.namelist() == ["summary.json", "timeline.txt"]
     assert list(tmp_path.iterdir()) == [target]
 
 
@@ -442,3 +463,269 @@ def test_multiple_logs_share_input_read_budget(tmp_path, monkeypatch, file_size)
         assert archive.read("logs/2026-12-08.log") == b"<REDACTED>\n"
         summary = json.loads(archive.read("summary.json"))
         assert "logs/2026-12-06.log" in summary["omitted_files"]
+
+
+def test_default_diagnostic_zip_path_prefers_desktop_and_avoids_same_second_collision(
+    monkeypatch, tmp_path: Path
+):
+    fake_desktop = tmp_path / "Desktop"
+    fake_desktop.mkdir()
+    monkeypatch.setattr(diag_mod, "desktop_dir", lambda: fake_desktop)
+
+    fixed_now = dt.datetime(2026, 12, 10, 9, 30, 45)
+    p1 = default_diagnostic_zip_path("my tool!", now=fixed_now)
+    assert p1 == fake_desktop / "my_tool-diag-20261210-093045.zip"
+
+    p1.write_bytes(b"zip1")
+    p2 = default_diagnostic_zip_path("my tool!", now=fixed_now)
+    assert p2 == fake_desktop / "my_tool-diag-20261210-093045-2.zip"
+
+    p2.write_bytes(b"zip2")
+    p3 = default_diagnostic_zip_path("my tool!", now=fixed_now)
+    assert p3 == fake_desktop / "my_tool-diag-20261210-093045-3.zip"
+
+
+def test_default_diagnostic_zip_path_falls_back_when_no_desktop(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(diag_mod, "desktop_dir", lambda: None)
+    monkeypatch.setenv(DATA_DIR_ENV, str(tmp_path / "appdata"))
+
+    fixed_now = dt.datetime(2026, 12, 10, 8, 0, 0)
+    p_custom = default_diagnostic_zip_path("pqpr", fallback_dir=tmp_path / "custom", now=fixed_now)
+    assert p_custom == tmp_path / "custom" / "diag" / "pqpr-diag-20261210-080000.zip"
+
+    p_default = default_diagnostic_zip_path("pqpr", now=fixed_now)
+    assert p_default == tmp_path / "appdata" / "diag" / "pqpr-diag-20261210-080000.zip"
+
+
+def test_export_diagnostic_zip_falls_back_to_data_diag_when_desktop_unwritable(
+    monkeypatch, tmp_path: Path
+):
+    fake_desktop = tmp_path / "readonly_desktop"
+    fake_desktop.mkdir()
+    monkeypatch.setenv(DATA_DIR_ENV, str(tmp_path / "appdata"))
+    monkeypatch.setattr(diag_mod, "desktop_dir", lambda: fake_desktop)
+
+    real_write = diag_mod._write_zip_atomic
+
+    def fail_on_desktop(target: Path, entries):
+        if target.parent == fake_desktop:
+            raise PermissionError("desktop is read-only")
+        return real_write(target, entries)
+
+    monkeypatch.setattr(diag_mod, "_write_zip_atomic", fail_on_desktop)
+
+    result = export_diagnostic_zip(app_id="pqpr", app_version="1.0.0", log_dir=tmp_path / "logs")
+    assert result.zip_path.parent == tmp_path / "appdata" / "diag"
+    assert result.zip_path.is_file()
+
+    # 显式传入 output_path 时不自动改道
+    explicit_target = fake_desktop / "explicit.zip"
+    with pytest.raises(OSError, match="诊断包"):
+        export_diagnostic_zip(
+            explicit_target, app_id="pqpr", app_version="1.0.0", log_dir=tmp_path / "logs"
+        )
+
+
+def test_reveal_in_file_manager_blocks_headless_and_test_envs(monkeypatch, tmp_path: Path):
+    target = tmp_path / "diag.zip"
+    target.write_bytes(b"zip")
+    called = []
+    monkeypatch.setattr(subprocess, "Popen", called.append)
+
+    # 默认在 pytest 下被 PYTEST_CURRENT_TEST 拦截
+    assert reveal_in_file_manager(target) is False
+    assert called == []
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    assert reveal_in_file_manager(target, allow_ui=False) is False
+
+    monkeypatch.setenv("MSLAUNCHPAD_SCHEDULED", "1")
+    assert reveal_in_file_manager(target) is False
+    monkeypatch.delenv("MSLAUNCHPAD_SCHEDULED", raising=False)
+
+    monkeypatch.setenv("APP_SMOKE", "1")
+    assert reveal_in_file_manager(target) is False
+    assert called == []
+
+
+@pytest.mark.parametrize(
+    ("platform_name", "expected_arg"),
+    [
+        ("win32", "/select,"),
+        ("darwin", "-R"),
+        ("linux", None),
+    ],
+)
+def test_reveal_in_file_manager_platform_branches(
+    monkeypatch, tmp_path: Path, platform_name: str, expected_arg: str | None
+):
+    target = tmp_path / "diag.zip"
+    target.write_bytes(b"zip")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("MSLAUNCHPAD_SCHEDULED", raising=False)
+    monkeypatch.delenv("APP_SMOKE", raising=False)
+    monkeypatch.setattr(sys, "platform", platform_name)
+
+    launched: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "Popen", launched.append)
+
+    assert reveal_in_file_manager(target) is True
+    assert len(launched) == 1
+    cmd = launched[0]
+    if platform_name == "win32":
+        assert cmd[1] == f"/select,{target.resolve()}"
+    elif platform_name == "darwin":
+        assert cmd[1] == "-R"
+        assert cmd[2] == str(target.resolve())
+    else:
+        assert cmd[1] == str(target.resolve().parent)
+
+
+def test_reveal_in_file_manager_returns_false_on_popen_error(monkeypatch, tmp_path: Path):
+    target = tmp_path / "diag.zip"
+    target.write_bytes(b"zip")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("MSLAUNCHPAD_SCHEDULED", raising=False)
+    monkeypatch.delenv("APP_SMOKE", raising=False)
+
+    def _boom(cmd):
+        raise OSError("cannot launch")
+
+    monkeypatch.setattr(subprocess, "Popen", _boom)
+    assert reveal_in_file_manager(target) is False
+
+
+def test_export_diagnostic_zip_reveal_flag(monkeypatch, tmp_path: Path):
+    target = tmp_path / "out.zip"
+    seen: list[Path] = []
+
+    def fake_reveal(path: Path) -> bool:
+        seen.append(Path(path))
+        return True
+
+    monkeypatch.setattr(diag_mod, "reveal_in_file_manager", fake_reveal)
+
+    res_no_reveal = export_diagnostic_zip(
+        target, app_id="demo", app_version="1.0", log_dir=tmp_path, reveal=False
+    )
+    assert res_no_reveal.revealed is False
+    assert seen == []
+
+    res_reveal = export_diagnostic_zip(
+        target, app_id="demo", app_version="1.0", log_dir=tmp_path, reveal=True
+    )
+    assert res_reveal.revealed is True
+    assert res_reveal.to_dict()["revealed"] is True
+    assert seen == [target]
+
+
+def test_export_diagnostic_zip_includes_actions_and_sorted_redacted_timeline(
+    monkeypatch, tmp_path: Path
+):
+    monkeypatch.setattr(getpass, "getuser", lambda: "David.Wang3")
+    monkeypatch.setenv("USER", "David.Wang3")
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+
+    # 写入运行日志（含信息、告警、失败）
+    runlog_times = iter([
+        dt.datetime(2026, 12, 8, 9, 0, 1),
+        dt.datetime(2026, 12, 8, 9, 0, 5),
+        dt.datetime(2026, 12, 8, 9, 0, 15),
+    ])
+    rl = RunLog(log_dir=log_dir, clock=lambda: next(runlog_times))
+    rl.info("普通信息不进入时间线")
+    rl.warn("网络波动，密钥=TOP-SECRET-777，重试中")
+    rl.error(r"读取 C:\Users\David.Wang3\data.xlsx 失败")
+
+    # 写入操作日志（故意不传 extra_secrets，验证导出阶段也会二次脱敏）
+    action_times = iter([
+        dt.datetime(2026, 12, 8, 9, 0, 2),
+        dt.datetime(2026, 12, 8, 9, 0, 10),
+    ])
+    al = ActionLog(log_dir=log_dir, clock=lambda: next(action_times))
+    al.record("click_sync", source="ui", target="btn-sync", status="ok", duration_ms=88)
+    al.record(
+        "fetch_api",
+        source="bridge",
+        target="/api/sync",
+        status="error",
+        detail="token=TOP-SECRET-777",
+    )
+
+    out_zip = tmp_path / "diag_with_actions.zip"
+    result = export_diagnostic_zip(
+        out_zip,
+        app_id="pqpr",
+        app_version="0.2.0",
+        log_dir=log_dir,
+        extra_secrets=["TOP-SECRET-777"],
+    )
+    assert result.zip_path == out_zip
+
+    with zipfile.ZipFile(out_zip) as zf:
+        names = zf.namelist()
+        assert names == [
+            "summary.json",
+            "timeline.txt",
+            "logs/2026-12-08.log",
+            "actions/actions-2026-12-08.jsonl",
+        ]
+        summary = json.loads(zf.read("summary.json").decode("utf-8"))
+        assert summary["action_files"] == ["actions/actions-2026-12-08.jsonl"]
+        assert summary["files"] == names
+
+        actions_payload = zf.read("actions/actions-2026-12-08.jsonl").decode("utf-8")
+        assert "TOP-SECRET-777" not in actions_payload
+        assert "<REDACTED>" in actions_payload
+
+        timeline = zf.read("timeline.txt").decode("utf-8")
+        assert "TOP-SECRET-777" not in timeline
+        assert "David.Wang3" not in timeline
+        assert "普通信息不进入时间线" not in timeline
+        lines = [line for line in timeline.splitlines() if line.strip()]
+        assert len(lines) == 4
+        # 按时间正序：09:00:02 操作 -> 09:00:05 告警 -> 09:00:10 操作 -> 09:00:15 失败
+        assert lines[0].startswith("2026-12-08 09:00:02 [操作][ui][ok] click_sync")
+        assert lines[1].startswith("2026-12-08 09:00:05 [日志][告警]")
+        assert lines[2].startswith("2026-12-08 09:00:10 [操作][bridge][error] fetch_api")
+        assert lines[3].startswith("2026-12-08 09:00:15 [日志][失败]")
+
+
+def test_export_diagnostic_zip_timeline_caps_at_200_and_supports_separate_action_dir(
+    tmp_path: Path,
+):
+    log_dir = tmp_path / "logs"
+    action_dir = tmp_path / "actions_custom"
+    log_dir.mkdir()
+    action_dir.mkdir()
+
+    base = dt.datetime(2026, 12, 8, 8, 0, 0)
+    idx = [0]
+
+    def tick() -> dt.datetime:
+        val = base + dt.timedelta(seconds=idx[0])
+        idx[0] += 1
+        return val
+
+    al = ActionLog(log_dir=action_dir, clock=tick)
+    for i in range(250):
+        al.record(f"step_{i:03d}")
+
+    out_zip = tmp_path / "capped_timeline.zip"
+    export_diagnostic_zip(
+        out_zip,
+        app_id="demo",
+        app_version="0.2.0",
+        log_dir=log_dir,
+        action_log_dir=action_dir,
+    )
+
+    with zipfile.ZipFile(out_zip) as zf:
+        summary = json.loads(zf.read("summary.json").decode("utf-8"))
+        assert summary["action_files"] == ["actions/actions-2026-12-08.jsonl"]
+        lines = [line for line in zf.read("timeline.txt").decode("utf-8").splitlines() if line]
+        assert len(lines) == 200
+        assert "step_050" in lines[0]
+        assert "step_249" in lines[-1]

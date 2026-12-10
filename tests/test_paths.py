@@ -4,7 +4,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from mskit.paths import DATA_DIR_ENV, data_dir, logs_dir
+from mskit.paths import DATA_DIR_ENV, data_dir, desktop_dir, logs_dir
 
 
 def test_data_dir_prefers_env_var_and_strips_whitespace(monkeypatch, tmp_path: Path):
@@ -72,3 +72,88 @@ def test_ensure_creates_directories_and_never_raises_when_blocked(monkeypatch, t
     assert blocked_data == blocker / "sub"
     blocked_logs = logs_dir(base_dir=blocker, ensure=True)
     assert blocked_logs == blocker / "logs"
+
+
+def test_desktop_dir_posix_returns_existing_desktop_or_none(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    # Desktop 目录不存在时返回 None
+    assert desktop_dir() is None
+
+    # 同名普通文件也不算有效桌面目录
+    desktop_file = fake_home / "Desktop"
+    desktop_file.write_text("not a dir", encoding="utf-8")
+    assert desktop_dir() is None
+
+    # 真实目录存在时返回该 Path
+    desktop_file.unlink()
+    desktop_file.mkdir()
+    assert desktop_dir() == desktop_file
+
+
+def test_desktop_dir_handles_home_exception(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    def _boom(cls):
+        raise RuntimeError("no home")
+
+    monkeypatch.setattr(Path, "home", classmethod(_boom))
+    assert desktop_dir() is None
+
+
+def test_desktop_dir_windows_prefers_known_folder_and_frees_memory(monkeypatch, tmp_path: Path):
+    import ctypes
+    from types import SimpleNamespace
+
+    import mskit.paths as paths_mod
+
+    onedrive_desktop = tmp_path / "OneDrive" / "Desktop"
+    onedrive_desktop.mkdir(parents=True)
+    freed: list[int] = []
+
+    def fake_shgetknownfolderpath(rfid, flags, token, out_ptr):
+        # 写入一个非零哨兵指针值
+        ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value = 0x123456
+        return 0
+
+    def fake_cotaskmemfree(ptr):
+        freed.append(ptr.value)
+
+    fake_windll = SimpleNamespace(
+        shell32=SimpleNamespace(SHGetKnownFolderPath=fake_shgetknownfolderpath),
+        ole32=SimpleNamespace(CoTaskMemFree=fake_cotaskmemfree),
+    )
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+    monkeypatch.setattr(ctypes, "wstring_at", lambda addr: str(onedrive_desktop))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "other_home"))
+
+    assert paths_mod.desktop_dir() == onedrive_desktop
+    assert freed == [0x123456]
+
+
+def test_desktop_dir_windows_falls_back_to_home_desktop_on_api_failure(monkeypatch, tmp_path: Path):
+    import ctypes
+    from types import SimpleNamespace
+
+    fake_home = tmp_path / "win_home"
+    fallback_desktop = fake_home / "Desktop"
+    fallback_desktop.mkdir(parents=True)
+
+    def fail_shgetknownfolderpath(*args):
+        return -1
+
+    fake_windll = SimpleNamespace(
+        shell32=SimpleNamespace(SHGetKnownFolderPath=fail_shgetknownfolderpath),
+        ole32=SimpleNamespace(CoTaskMemFree=lambda ptr: None),
+    )
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    assert desktop_dir() == fallback_desktop

@@ -2,6 +2,17 @@
 
 本文件记录 `mskit` 各版本的用户可见改动。
 
+## [0.2.0] - 2026-12-10
+
+### 新增能力
+
+- **真实桌面目录解析（`mskit.paths`）**：新增 `desktop_dir()`，Windows 优先调用 `SHGetKnownFolderPath(FOLDERID_Desktop)` 兼容 OneDrive 重定向桌面，macOS/Linux 返回 `~/Desktop`，目录不可用时返回 `None` 且绝不抛异常。
+- **诊断包默认落桌面与高亮定位（`mskit.diag`）**：
+  - 新增 `default_diagnostic_zip_path()`，默认将诊断包落到用户桌面（同秒重名自动追加 `-2`、`-3` 防覆盖），桌面不可用或不可写时自动降级到 `data_dir() / "diag"`。
+  - 新增 `reveal_in_file_manager()` 与 `export_diagnostic_zip(..., reveal=True)`，导出后可在系统文件管理器中高亮选中诊断包（无头/定时/测试环境自动拦截不弹窗），`DiagnosticResult` 新增 `revealed` 字段。
+- **用户操作日志底座（`mskit.actionlog`）**：新增 `ActionLog`、`cleanup_old_action_logs()` 与 `read_action_log_file()`，按天写入 `actions-YYYY-MM-DD.jsonl`，线程安全、写盘失败静默降级、落盘前自动脱敏与裁剪过长文本，并自动清理超期（默认 30 天）旧文件。
+- **诊断包自动收录操作日志与可读时间线（`mskit.diag`）**：`export_diagnostic_zip()` 新增 `action_log_dir` 参数（默认复用 `log_dir`），自动脱敏打包 `actions/actions-YYYY-MM-DD.jsonl`，并在压缩包根目录生成按时间正序合并操作记录与运行日志告警/失败条目的 `timeline.txt`（最多保留最近 200 条）；`summary.json` 新增 `action_files` 字段。
+
 ## [0.1.1] - 2026-12-08
 
 ### 修复

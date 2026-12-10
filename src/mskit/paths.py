@@ -11,20 +11,85 @@
 """
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import logging
 import os
 import sys
+import uuid
 from pathlib import Path
 
 __all__ = [
     "DATA_DIR_ENV",
     "data_dir",
+    "desktop_dir",
     "logs_dir",
 ]
 
 DATA_DIR_ENV = "MSLAUNCHPAD_DATA_DIR"
+_FOLDERID_DESKTOP_STR = "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}"
 
 _log = logging.getLogger(__name__)
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_uint32),
+        ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+def _windows_known_desktop_dir() -> Path | None:
+    """通过 Windows SHGetKnownFolderPath 获取真实桌面路径（兼容 OneDrive 重定向）。"""
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+    guid = _GUID.from_buffer_copy(uuid.UUID(_FOLDERID_DESKTOP_STR).bytes_le)
+    ptr = ctypes.c_void_p()
+    try:
+        hr = windll.shell32.SHGetKnownFolderPath(
+            ctypes.byref(guid),
+            ctypes.c_uint32(0),
+            ctypes.c_void_p(0),
+            ctypes.byref(ptr),
+        )
+        if hr != 0 or not ptr.value:
+            return None
+        raw_path = ctypes.wstring_at(ptr.value).strip()
+        return Path(raw_path) if raw_path else None
+    except Exception:  # noqa: BLE001 - 桌面解析失败时安全降级，绝不抛异常
+        return None
+    finally:
+        if ptr.value:
+            with contextlib.suppress(Exception):
+                windll.ole32.CoTaskMemFree(ptr)
+
+
+def desktop_dir() -> Path | None:
+    """返回当前用户的真实桌面目录；目录不存在或解析失败时返回 ``None``，绝不抛异常。
+
+    - Windows：优先调用 ``SHGetKnownFolderPath(FOLDERID_Desktop)``（兼容 OneDrive 重定向），
+      失败时退回 ``Path.home() / "Desktop"``；
+    - macOS / Linux：使用 ``Path.home() / "Desktop"``。
+    """
+    candidates: list[Path] = []
+    if sys.platform == "win32":
+        known = _windows_known_desktop_dir()
+        if known is not None:
+            candidates.append(known)
+
+    with contextlib.suppress(Exception):
+        candidates.append(Path.home() / "Desktop")
+
+    for candidate in candidates:
+        try:
+            if candidate.is_dir():
+                return candidate
+        except OSError:
+            continue
+    return None
 
 
 def _default_fallback() -> Path:

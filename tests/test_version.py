@@ -27,3 +27,18 @@ def test_get_version_falls_back_when_not_installed(monkeypatch):
     monkeypatch.setattr(importlib.metadata, "version", _raise_not_found)
 
     assert mskit.get_version() == "0.0.0+unknown"
+
+
+def test_public_exports_include_v020_apis():
+    expected = {
+        "desktop_dir",
+        "default_diagnostic_zip_path",
+        "reveal_in_file_manager",
+        "ActionLog",
+        "cleanup_old_action_logs",
+        "read_action_log_file",
+        "actionlog",
+    }
+    assert expected.issubset(set(mskit.__all__))
+    for name in expected:
+        assert hasattr(mskit, name)
