@@ -26,6 +26,7 @@ from typing import Any
 from mskit.paths import data_dir, desktop_dir, logs_dir
 
 __all__ = [
+    "DIAG_DIR_ENV",
     "DiagnosticResult",
     "collect_env_info",
     "default_diagnostic_zip_path",
@@ -33,6 +34,8 @@ __all__ = [
     "redact_text",
     "reveal_in_file_manager",
 ]
+
+DIAG_DIR_ENV = "MSKIT_DIAG_DIR"
 
 # 用户名允许空格和内部单引号；末尾单引号属于路径外的引号。
 _HOME_TAIL = r"[^\\/\"'\r\n]+(?:'[^\\/\"'\r\n]+)*"
@@ -282,6 +285,9 @@ def default_diagnostic_zip_path(
 ) -> Path:
     """生成诊断包默认落盘路径：优先放用户桌面，桌面不可用时退回 ``diag`` 目录。
 
+    若环境变量 ``MSKIT_DIAG_DIR`` 设置了非空路径，则优先写入该目录（供测试与 CI
+    隔离，避免污染真实桌面）；空串或纯空白视作未设置。
+
     文件名格式为 ``<safe_id>-diag-YYYYMMDD-HHMMSS.zip``，同目录重名时自动追加
     ``-2``、``-3`` 防止覆盖。
     """
@@ -290,12 +296,16 @@ def default_diagnostic_zip_path(
     stamp = moment.strftime("%Y%m%d-%H%M%S")
     stem = f"{safe_id}-diag-{stamp}"
 
-    desktop = desktop_dir()
-    if desktop is not None:
-        target_dir = desktop
+    override = os.environ.get(DIAG_DIR_ENV, "").strip()
+    if override:
+        target_dir = Path(override)
     else:
-        base = Path(fallback_dir) if fallback_dir else data_dir()
-        target_dir = base / "diag"
+        desktop = desktop_dir()
+        if desktop is not None:
+            target_dir = desktop
+        else:
+            base = Path(fallback_dir) if fallback_dir else data_dir()
+            target_dir = base / "diag"
     return _unique_zip_path(target_dir, stem)
 
 

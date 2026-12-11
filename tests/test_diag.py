@@ -468,6 +468,7 @@ def test_multiple_logs_share_input_read_budget(tmp_path, monkeypatch, file_size)
 def test_default_diagnostic_zip_path_prefers_desktop_and_avoids_same_second_collision(
     monkeypatch, tmp_path: Path
 ):
+    monkeypatch.delenv("MSKIT_DIAG_DIR", raising=False)
     fake_desktop = tmp_path / "Desktop"
     fake_desktop.mkdir()
     monkeypatch.setattr(diag_mod, "desktop_dir", lambda: fake_desktop)
@@ -483,6 +484,32 @@ def test_default_diagnostic_zip_path_prefers_desktop_and_avoids_same_second_coll
     p2.write_bytes(b"zip2")
     p3 = default_diagnostic_zip_path("my tool!", now=fixed_now)
     assert p3 == fake_desktop / "my_tool-diag-20261210-093045-3.zip"
+
+
+def test_default_diagnostic_zip_path_respects_mskit_diag_dir_env(monkeypatch, tmp_path: Path):
+    override_dir = tmp_path / "ci-diag-out"
+    monkeypatch.setenv("MSKIT_DIAG_DIR", str(override_dir))
+
+    def _forbid_desktop():
+        raise AssertionError("设置 MSKIT_DIAG_DIR 时不应查询真实桌面")
+
+    monkeypatch.setattr(diag_mod, "desktop_dir", _forbid_desktop)
+
+    fixed_now = dt.datetime(2026, 12, 11, 1, 30, 0)
+    p = default_diagnostic_zip_path("ledata", now=fixed_now)
+    assert p == override_dir / "ledata-diag-20261211-013000.zip"
+
+    res = export_diagnostic_zip(app_id="ledata", app_version="1.0.0", log_dir=tmp_path / "logs")
+    assert res.zip_path.parent == override_dir
+    assert res.zip_path.is_file()
+
+    # 空串或纯空白视作未设置，恢复默认走桌面。
+    fake_desktop = tmp_path / "Desktop"
+    fake_desktop.mkdir()
+    monkeypatch.setenv("MSKIT_DIAG_DIR", "   ")
+    monkeypatch.setattr(diag_mod, "desktop_dir", lambda: fake_desktop)
+    p_blank = default_diagnostic_zip_path("ledata", now=fixed_now)
+    assert p_blank == fake_desktop / "ledata-diag-20261211-013000.zip"
 
 
 def test_default_diagnostic_zip_path_falls_back_when_no_desktop(monkeypatch, tmp_path: Path):
