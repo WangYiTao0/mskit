@@ -2,6 +2,15 @@
 
 本文件记录 `mskit` 各版本的用户可见改动。
 
+## [0.3.0] - 2026-12-11
+
+### 新增能力
+
+- **文件原子写、占用检测与一键打开（`mskit.files`）**：新增 `FileBusyError`、`atomic_output()`、`atomic_write_bytes()`、`atomic_write_text()`、`atomic_write_json()`、`is_file_locked()` 与 `open_path()`；写文件统一走同目录临时文件 `fsync` + `os.replace` 原子替换，遇 Excel 等独占占用自动转中文人话提示，无头/定时/测试环境自动静默不弹窗。
+- **容错 JSON 配置存储（`mskit.config`）**：新增 `ConfigStore`，默认落盘在 `MSLAUNCHPAD_DATA_DIR/config.json`，支持与默认值递归深合并、损坏文件自动备份为 `.corrupt-<时间戳>` 并回退默认值，以及 `load()` / `save()` / `update()` / `reset()` 一键恢复默认配置。
+- **防卡死环境预检（`mskit.preflight`）**：新增 `PreflightItem`、`PreflightReport`、`check_path_accessible()`（守护线程短超时防 UNC 共享盘卡死）、`check_tcp_reachable()` 与 `run_preflight()`。
+- **长任务协作取消令牌（`mskit.cancel`）**：新增线程安全的 `CancelToken` 与 `TaskCancelled`，支持幂等取消、检查点中断与回调异常隔离。
+
 ## [0.2.0] - 2026-12-10
 
 ### 行为变更
