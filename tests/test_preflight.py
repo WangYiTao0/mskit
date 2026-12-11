@@ -1,0 +1,109 @@
+"""mskit.preflight 单元测试：路径可达/可写、超时防卡死、TCP 探针与聚合容错。"""
+from __future__ import annotations
+
+import socket
+import threading
+import time
+from pathlib import Path
+
+from mskit import preflight
+from mskit.preflight import (
+    PreflightItem,
+    check_path_accessible,
+    check_tcp_reachable,
+    run_preflight,
+)
+
+
+def test_check_path_accessible_ok_and_missing(tmp_path: Path):
+    sample = tmp_path / "input.csv"
+    sample.write_text("a,b\n1,2\n", encoding="utf-8")
+
+    dir_ok = check_path_accessible(tmp_path, name="工作目录", writable=True)
+    assert dir_ok.ok is True
+    assert dir_ok.name == "工作目录"
+    assert dir_ok.to_dict()["ok"] is True
+
+    file_ok = check_path_accessible(sample, writable=True)
+    assert file_ok.ok is True
+
+    missing_read = check_path_accessible(tmp_path / "missing.csv", writable=False)
+    assert missing_read.ok is False
+    assert "不存在" in missing_read.message
+    assert missing_read.hint != ""
+
+    # writable=True 且目标文件尚不存在、但父目录可写时应通过
+    future_out = check_path_accessible(tmp_path / "new_output.xlsx", writable=True)
+    assert future_out.ok is True
+
+
+def test_check_path_accessible_times_out_quickly(tmp_path: Path, monkeypatch):
+    gate = threading.Event()
+
+    def _slow_probe(_target: Path, *, writable: bool) -> tuple[bool, str, str]:
+        gate.wait(timeout=2.0)
+        return (True, "late", "")
+
+    monkeypatch.setattr(preflight, "_probe_path_sync", _slow_probe)
+
+    started = time.monotonic()
+    item = check_path_accessible(tmp_path, name="共享盘", timeout_sec=0.05)
+    elapsed = time.monotonic() - started
+    gate.set()
+
+    assert item.ok is False
+    assert item.name == "共享盘"
+    assert "超时" in item.message
+    assert item.hint != ""
+    assert elapsed < 0.8
+
+
+def test_check_tcp_reachable_success_and_failure():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+
+        ok_item = check_tcp_reachable("127.0.0.1", port, name="本地测试服务", timeout_sec=1.0)
+        assert ok_item.ok is True
+        assert ok_item.name == "本地测试服务"
+
+    # 端口关闭后应返回失败与人话建议
+    fail_item = check_tcp_reachable("127.0.0.1", port, name="已关闭服务", timeout_sec=1.0)
+    assert fail_item.ok is False
+    assert fail_item.hint != ""
+
+
+def test_check_tcp_reachable_timeout_message(monkeypatch):
+    def _raise_timeout(_addr: tuple[str, int], timeout: float | None = None):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(socket, "create_connection", _raise_timeout)
+
+    item = check_tcp_reachable("10.0.0.1", 5432, name="内网库", timeout_sec=0.2)
+    assert item.ok is False
+    assert "超时" in item.message
+    assert "VPN" in item.hint
+
+
+def test_run_preflight_aggregates_and_catches_unexpected_exceptions():
+    def _ok_check() -> PreflightItem:
+        return PreflightItem(name="A", ok=True, message="通过")
+
+    def _broken_check() -> PreflightItem:
+        raise RuntimeError("驱动加载失败")
+
+    def _fail_check() -> PreflightItem:
+        return PreflightItem(name="C", ok=False, message="不可达", hint="检查网络")
+
+    ok_report = run_preflight([_ok_check])
+    assert ok_report.ok is True
+    assert len(ok_report.items) == 1
+    assert ok_report.to_dict()["ok"] is True
+
+    mixed_report = run_preflight([_ok_check, _broken_check, _fail_check])
+    assert mixed_report.ok is False
+    assert [item.ok for item in mixed_report.items] == [True, False, False]
+    assert mixed_report.items[1].name == "_broken_check"
+    assert "驱动加载失败" in mixed_report.items[1].message
+    assert len(mixed_report.to_dict()["items"]) == 3

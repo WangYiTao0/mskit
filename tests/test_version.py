@@ -42,3 +42,30 @@ def test_public_exports_include_v020_apis():
     assert expected.issubset(set(mskit.__all__))
     for name in expected:
         assert hasattr(mskit, name)
+
+
+def test_public_exports_include_v030_apis():
+    expected = {
+        "files",
+        "FileBusyError",
+        "atomic_output",
+        "atomic_write_bytes",
+        "atomic_write_text",
+        "atomic_write_json",
+        "is_file_locked",
+        "open_path",
+        "config",
+        "ConfigStore",
+        "preflight",
+        "PreflightItem",
+        "PreflightReport",
+        "check_path_accessible",
+        "check_tcp_reachable",
+        "run_preflight",
+        "cancel",
+        "TaskCancelled",
+        "CancelToken",
+    }
+    assert expected.issubset(set(mskit.__all__))
+    for name in expected:
+        assert hasattr(mskit, name)

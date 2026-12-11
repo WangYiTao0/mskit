@@ -58,6 +58,10 @@ def test_wheel_contains_mskit_and_has_zero_runtime_dependencies(wheel: Path):
             "mskit/actionlog.py",
             "mskit/diag.py",
             "mskit/crash.py",
+            "mskit/files.py",
+            "mskit/config.py",
+            "mskit/preflight.py",
+            "mskit/cancel.py",
         }
         assert expected_modules.issubset(names), f"wheel 缺少模块：{expected_modules - names}"
 

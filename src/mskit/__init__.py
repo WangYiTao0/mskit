@@ -7,14 +7,31 @@
 - :mod:`mskit.runlog` —— 运行日志缓冲、按天落盘与自动过期清理；
 - :mod:`mskit.actionlog` —— 用户操作日志按天 JSONL 落盘、脱敏裁剪与过期清理；
 - :mod:`mskit.diag` —— 敏感信息脱敏、环境采集、默认落桌面诊断包与可读时间线；
-- :mod:`mskit.crash` —— 主线程与子线程未捕获异常兜底。
+- :mod:`mskit.crash` —— 主线程与子线程未捕获异常兜底；
+- :mod:`mskit.files` —— 原子写盘、文件占用检测、中文占用异常与跨平台打开；
+- :mod:`mskit.config` —— 带默认值深合并、坏文件备份与一键重置的 JSON 配置存储；
+- :mod:`mskit.preflight` —— 防卡死路径探针与短超时 TCP 环境预检；
+- :mod:`mskit.cancel` —— 线程安全的任务协作式取消令牌。
 """
 from __future__ import annotations
 
 import importlib.metadata
 
-from mskit import actionlog, crash, diag, paths, runlog, single_instance
+from mskit import (
+    actionlog,
+    cancel,
+    config,
+    crash,
+    diag,
+    files,
+    paths,
+    preflight,
+    runlog,
+    single_instance,
+)
 from mskit.actionlog import ActionLog, cleanup_old_action_logs, read_action_log_file
+from mskit.cancel import CancelToken, TaskCancelled
+from mskit.config import ConfigStore
 from mskit.crash import CrashHooks, CrashReport, install_exception_hooks
 from mskit.diag import (
     DiagnosticResult,
@@ -24,7 +41,23 @@ from mskit.diag import (
     redact_text,
     reveal_in_file_manager,
 )
+from mskit.files import (
+    FileBusyError,
+    atomic_output,
+    atomic_write_bytes,
+    atomic_write_json,
+    atomic_write_text,
+    is_file_locked,
+    open_path,
+)
 from mskit.paths import DATA_DIR_ENV, data_dir, desktop_dir, logs_dir
+from mskit.preflight import (
+    PreflightItem,
+    PreflightReport,
+    check_path_accessible,
+    check_tcp_reachable,
+    run_preflight,
+)
 from mskit.runlog import (
     LEVEL_LABELS,
     LEVELS,
@@ -55,30 +88,49 @@ __all__ = [
     "LEVEL_LABELS",
     "RUN_STATUSES",
     "ActionLog",
+    "CancelToken",
+    "ConfigStore",
     "CrashHooks",
     "CrashReport",
     "DiagnosticResult",
+    "FileBusyError",
+    "PreflightItem",
+    "PreflightReport",
     "RunLog",
     "RunLogHandler",
+    "TaskCancelled",
     "__version__",
     "actionlog",
+    "atomic_output",
+    "atomic_write_bytes",
+    "atomic_write_json",
+    "atomic_write_text",
+    "cancel",
+    "check_path_accessible",
+    "check_tcp_reachable",
     "cleanup_old_action_logs",
     "cleanup_old_logs",
     "collect_env_info",
+    "config",
     "crash",
     "data_dir",
     "default_diagnostic_zip_path",
     "desktop_dir",
     "diag",
     "export_diagnostic_zip",
+    "files",
     "get_version",
     "install_exception_hooks",
+    "is_file_locked",
     "logs_dir",
+    "open_path",
     "paths",
+    "preflight",
     "read_action_log_file",
     "read_log_file",
     "redact_text",
     "reveal_in_file_manager",
+    "run_preflight",
     "runlog",
     "single_instance",
 ]

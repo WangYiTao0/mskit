@@ -14,7 +14,7 @@
 在小程序的 `requirements.txt` 中钉死版本 wheel URL（无需凭据）：
 
 ```text
-mskit @ https://github.com/WangYiTao0/mskit/releases/download/v0.2.0/mskit-0.2.0-py3-none-any.whl
+mskit @ https://github.com/WangYiTao0/mskit/releases/download/v0.3.0/mskit-0.3.0-py3-none-any.whl
 ```
 
 本地开发：
@@ -128,6 +128,77 @@ def notify_user(report: CrashReport) -> None:
 hooks = install_exception_hooks(runlog, on_error=notify_user, app_name="我的工具")
 # 需要恢复原钩子时调用：
 # hooks.uninstall()
+```
+
+### 7. 文件原子写、占用检测与一键打开（`mskit.files`）
+
+先写入目标同目录的唯一临时文件并执行 `flush()` + `os.fsync()`，正常完成后再 `os.replace` 原子替换目标；中途出错自动清理临时文件，遇到 Excel 等独占占用或 `PermissionError` 时自动转抛中文人话异常 `FileBusyError`。另提供 `is_file_locked()` 检测占用与 `open_path()` 跨平台打开文件或目录（无头、定时任务及 pytest 环境自动静默返回 `False`）。
+
+```python
+from pathlib import Path
+from mskit import FileBusyError, atomic_output, atomic_write_json, is_file_locked, open_path
+
+out = Path("report.csv")
+if is_file_locked(out):
+    print("文件正被占用，请先关闭后再导出")
+
+try:
+    with atomic_output(out, mode="w", encoding="utf-8") as fh:
+        fh.write("col1,col2\n1,2\n")
+except FileBusyError as exc:
+    print(exc.user_message)
+
+atomic_write_json("summary.json", {"total": 12})
+open_path(out)
+```
+
+### 8. 容错 JSON 配置存储（`mskit.config`）
+
+默认落盘在 `data_dir(fallback=app_fallback_dir, ensure=True) / filename`。`load()` 自动将现有配置与 `defaults` 递归深合并（缺键补默认值、不丢用户已有值）；若 JSON 损坏或顶层非字典，自动备份为 `<stem>.corrupt-<时间戳><suffix>` 并返回默认值；`save()`、`update()`、`reset()` 全部走原子写盘。
+
+```python
+from mskit import ConfigStore
+
+store = ConfigStore(
+    defaults={"theme": "light", "export": {"auto_open": True, "indent": 2}},
+    filename="settings.json",
+)
+cfg = store.load()
+cfg = store.update({"export": {"auto_open": False}})
+cfg = store.reset()
+```
+
+### 9. 防卡死环境预检（`mskit.preflight`）
+
+`check_path_accessible()` 在守护线程中探测目录/文件可读或可写性，超过 `timeout_sec` 立即返回 `ok=False` 与中文提示（防止 Windows UNC 共享盘断网时卡死）；`check_tcp_reachable()` 进行短超时 TCP 连通性探针；`run_preflight()` 顺序汇总全部检查项，单项抛异常也安全兜底不崩溃。
+
+```python
+from mskit import check_path_accessible, check_tcp_reachable, run_preflight
+
+report = run_preflight([
+    lambda: check_path_accessible(r"\\fileserver\share\reports", name="共享目录", writable=True, timeout_sec=3.0),
+    lambda: check_tcp_reachable("db.internal", 5432, name="内网数据库", timeout_sec=2.0),
+])
+print(report.to_dict())
+```
+
+### 10. 线程安全任务取消令牌（`mskit.cancel`）
+
+为耗时批量导出、拉取、转换任务提供协作式取消能力：`cancel(reason=...)` 幂等触发取消并通知回调，`raise_if_cancelled()` 抛出携带中文 `reason` 的 `TaskCancelled`，已取消后注册的 `on_cancel(callback)` 会立即触发且回调异常不会向外扩散。
+
+```python
+from mskit import CancelToken, TaskCancelled
+
+token = CancelToken()
+token.on_cancel(lambda: print("收到取消信号，准备清理资源"))
+
+try:
+    for item in range(100):
+        token.raise_if_cancelled()
+        if item == 10:
+            token.cancel("用户点击了取消按钮")
+except TaskCancelled as exc:
+    print(exc.reason)
 ```
 
 ## 版本发布规则
