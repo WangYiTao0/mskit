@@ -34,6 +34,7 @@ from mskit.cancel import CancelToken, TaskCancelled
 from mskit.config import ConfigStore
 from mskit.crash import CrashHooks, CrashReport, install_exception_hooks
 from mskit.diag import (
+    DIAG_DIR_ENV,
     DiagnosticResult,
     collect_env_info,
     default_diagnostic_zip_path,
@@ -84,6 +85,7 @@ __version__ = get_version()
 
 __all__ = [
     "DATA_DIR_ENV",
+    "DIAG_DIR_ENV",
     "LEVELS",
     "LEVEL_LABELS",
     "RUN_STATUSES",
