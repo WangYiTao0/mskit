@@ -67,11 +67,18 @@ def _build_crash_report(
     thread_name: str,
 ) -> CrashReport:
     formatted = "".join(traceback.format_exception(exc_type, exc_value, exc_tb)).strip()
+    if exc_value is None:
+        exc_message = ""
+    else:
+        try:
+            exc_message = str(exc_value)
+        except Exception:  # noqa: BLE001 - 异常对象自身 __str__ 报错不得导致兜底钩子二次崩溃
+            exc_message = f"<{type(exc_value).__name__}>"
     return CrashReport(
         app_name=app_name,
         thread_name=thread_name,
         exc_type=exc_type.__name__,
-        exc_message=str(exc_value) if exc_value is not None else "",
+        exc_message=exc_message,
         user_message=_build_user_message(app_name),
         traceback_text=formatted,
     )

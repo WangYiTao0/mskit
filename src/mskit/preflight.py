@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import math
 import os
 import socket
 import tempfile
@@ -60,6 +61,16 @@ class PreflightReport:
             "ok": self.ok,
             "items": [item.to_dict() for item in self.items],
         }
+
+
+def _normalize_timeout(timeout_sec: float, default: float = 3.0) -> float:
+    try:
+        value = float(timeout_sec)
+    except (TypeError, ValueError):
+        value = default
+    if not math.isfinite(value):
+        value = default
+    return max(0.01, value)
 
 
 def _probe_directory_writable(directory: Path) -> None:
@@ -150,9 +161,18 @@ def check_path_accessible(
 
     适用于 Windows UNC 共享盘等可能阻塞数十秒的路径检查，避免界面假死。
     """
-    target = Path(path)
+    if isinstance(path, str) and not path.strip():
+        return PreflightItem(
+            name=name or "(空路径)",
+            ok=False,
+            message="未配置需要检查的路径",
+            hint="请先填写有效的目录或文件路径后重试。",
+            elapsed_ms=0,
+        )
+
+    target = Path(path.strip()) if isinstance(path, str) else Path(path)
     label = name or str(target)
-    effective_timeout = max(0.01, float(timeout_sec))
+    effective_timeout = _normalize_timeout(timeout_sec)
     result_box: list[tuple[bool, str, str]] = []
 
     def _worker() -> None:
@@ -199,67 +219,138 @@ def check_tcp_reachable(
     name: str = "",
     timeout_sec: float = 3.0,
 ) -> PreflightItem:
-    """短超时 TCP 连通性检测，失败时返回面向业务用户的中文排查建议。"""
-    label = name or f"{host}:{port}"
-    effective_timeout = max(0.01, float(timeout_sec))
-    started = time.monotonic()
-
-    try:
-        with socket.create_connection((host, int(port)), timeout=effective_timeout):
-            pass
-    except TimeoutError:
-        elapsed_ms = int((time.monotonic() - started) * 1000)
+    """短超时 TCP 连通性检测（含 DNS 防卡死保护），失败时返回面向业务用户的中文排查建议。"""
+    clean_host = host.strip() if isinstance(host, str) else ""
+    label = name or f"{clean_host or '(空地址)'}:{port}"
+    if not clean_host:
         return PreflightItem(
             name=label,
             ok=False,
-            message=f"连接超时（超过 {effective_timeout:g} 秒未响应）：{host}:{port}",
+            message="服务器地址不能为空",
+            hint="请检查配置中的服务器地址或域名是否已正确填写。",
+            elapsed_ms=0,
+        )
+
+    if isinstance(port, bool):
+        return PreflightItem(
+            name=label,
+            ok=False,
+            message=f"端口号无效：{port!r}",
+            hint="端口号必须是 1 到 65535 之间的整数，请检查配置后重试。",
+            elapsed_ms=0,
+        )
+    try:
+        port_int = int(port)
+    except (TypeError, ValueError):
+        return PreflightItem(
+            name=label,
+            ok=False,
+            message=f"端口号无效：{port!r}",
+            hint="端口号必须是 1 到 65535 之间的整数，请检查配置后重试。",
+            elapsed_ms=0,
+        )
+    if not (1 <= port_int <= 65535):
+        return PreflightItem(
+            name=label,
+            ok=False,
+            message=f"端口号超出有效范围（1–65535）：{port_int}",
+            hint="请确认目标服务端口号配置正确后重试。",
+            elapsed_ms=0,
+        )
+
+    effective_timeout = _normalize_timeout(timeout_sec)
+    result_box: list[tuple[bool, str, str]] = []
+
+    def _probe_tcp() -> None:
+        try:
+            with socket.create_connection((clean_host, port_int), timeout=effective_timeout):
+                pass
+            result_box.append((True, f"服务连接正常（{clean_host}:{port_int}）", ""))
+        except TimeoutError:
+            result_box.append(
+                (
+                    False,
+                    f"连接超时（超过 {effective_timeout:g} 秒未响应）：{clean_host}:{port_int}",
+                    "请检查公司网络或 VPN 是否已连接，以及目标服务端口是否开放。",
+                )
+            )
+        except socket.gaierror:
+            result_box.append(
+                (
+                    False,
+                    f"无法解析服务器地址：{clean_host}",
+                    "请检查地址拼写、DNS 设置，或确认已接入公司内网 / VPN。",
+                )
+            )
+        except OSError as exc:
+            result_box.append(
+                (
+                    False,
+                    f"无法连接到 {clean_host}:{port_int}（{exc.strerror or type(exc).__name__}）",
+                    "请确认目标服务已启动、端口号正确且未被防火墙拦截。",
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - 线程内兜底，绝不让未捕获异常溜出
+            result_box.append(
+                (
+                    False,
+                    f"网络连接检查异常：{clean_host}:{port_int}（{exc}）",
+                    "请检查网络配置或稍后重试。",
+                )
+            )
+
+    started = time.monotonic()
+    thread = threading.Thread(target=_probe_tcp, name="mskit-tcp-probe", daemon=True)
+    thread.start()
+    thread.join(timeout=effective_timeout)
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+
+    if thread.is_alive() or not result_box:
+        return PreflightItem(
+            name=label,
+            ok=False,
+            message=f"连接超时（超过 {effective_timeout:g} 秒未响应）：{clean_host}:{port_int}",
             hint="请检查公司网络或 VPN 是否已连接，以及目标服务端口是否开放。",
             elapsed_ms=elapsed_ms,
         )
-    except socket.gaierror:
-        elapsed_ms = int((time.monotonic() - started) * 1000)
-        return PreflightItem(
-            name=label,
-            ok=False,
-            message=f"无法解析服务器地址：{host}",
-            hint="请检查地址拼写、DNS 设置，或确认已接入公司内网 / VPN。",
-            elapsed_ms=elapsed_ms,
-        )
-    except OSError as exc:
-        elapsed_ms = int((time.monotonic() - started) * 1000)
-        return PreflightItem(
-            name=label,
-            ok=False,
-            message=f"无法连接到 {host}:{port}（{exc.strerror or type(exc).__name__}）",
-            hint="请确认目标服务已启动、端口号正确且未被防火墙拦截。",
-            elapsed_ms=elapsed_ms,
-        )
 
-    elapsed_ms = int((time.monotonic() - started) * 1000)
+    ok, message, hint = result_box[0]
     return PreflightItem(
         name=label,
-        ok=True,
-        message=f"服务连接正常（{host}:{port}）",
-        hint="",
+        ok=ok,
+        message=message,
+        hint=hint,
         elapsed_ms=elapsed_ms,
     )
 
 
 def run_preflight(checks: Sequence[Callable[[], PreflightItem]]) -> PreflightReport:
-    """顺序执行一组预检项并返回汇总报告；单项抛异常也会安全兜底为失败。"""
+    """顺序执行一组预检项并返回汇总报告；单项抛异常或返回非法结果也会安全兜底为失败。"""
     items: list[PreflightItem] = []
     for index, check in enumerate(checks, start=1):
         started = time.monotonic()
+        fallback_name = getattr(check, "__name__", "") or f"check-{index}"
         try:
             item = check()
         except Exception as exc:  # noqa: BLE001 - 单项预检异常不得拖垮整体预检
             elapsed_ms = int((time.monotonic() - started) * 1000)
-            fallback_name = getattr(check, "__name__", "") or f"check-{index}"
             items.append(
                 PreflightItem(
                     name=fallback_name,
                     ok=False,
                     message=f"预检项执行失败：{exc}",
+                    hint="请重试；若问题持续，请导出诊断包联系维护人员。",
+                    elapsed_ms=elapsed_ms,
+                )
+            )
+            continue
+        if not isinstance(item, PreflightItem):
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            items.append(
+                PreflightItem(
+                    name=fallback_name,
+                    ok=False,
+                    message="预检项返回结果格式异常，未能完成校验。",
                     hint="请重试；若问题持续，请导出诊断包联系维护人员。",
                     elapsed_ms=elapsed_ms,
                 )

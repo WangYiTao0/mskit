@@ -11,6 +11,7 @@ import datetime as dt
 import getpass
 import importlib.metadata
 import json
+import math
 import os
 import platform as std_platform
 import re
@@ -168,22 +169,77 @@ def redact_text(text: str, extra_secrets: Iterable[str] = ()) -> str:
     return result
 
 
-def _redact_value(value: Any, extra_secrets: Iterable[str] = ()) -> Any:
-    """递归把任意结构转换成可 JSON 序列化且完成脱敏的值。"""
-    if value is None or isinstance(value, (bool, int, float)):
+_MAX_REDACT_DEPTH = 16
+
+
+def _safe_str(value: Any) -> str:
+    try:
+        return str(value)
+    except Exception:  # noqa: BLE001 - 任意异常对象不得拖垮诊断脱敏
+        return f"<{type(value).__name__}>"
+
+
+def _unique_redacted_key(existing: Mapping[str, Any], key: str) -> str:
+    if key not in existing:
+        return key
+    suffix = 2
+    while f"{key}-{suffix}" in existing:
+        suffix += 1
+    return f"{key}-{suffix}"
+
+
+def _redact_value(
+    value: Any,
+    extra_secrets: Iterable[str] = (),
+    *,
+    _depth: int = 0,
+    _seen: set[int] | None = None,
+) -> Any:
+    """递归把任意结构转换成可 JSON 序列化且完成脱敏的值（防数字密钥泄露、NaN 与循环引用）。"""
+    secrets = extra_secrets if isinstance(extra_secrets, tuple) else tuple(extra_secrets)
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    if isinstance(value, (int, float)):
+        if secrets:
+            text_val = str(value)
+            if redact_text(text_val, extra_secrets=secrets) != text_val:
+                return "<REDACTED>"
         return value
     if isinstance(value, str):
-        return redact_text(value, extra_secrets=extra_secrets)
+        return redact_text(value, extra_secrets=secrets)
     if isinstance(value, PurePath):
-        return redact_text(str(value), extra_secrets=extra_secrets)
-    if isinstance(value, Mapping):
-        return {
-            redact_text(str(k), extra_secrets=extra_secrets): _redact_value(v, extra_secrets)
-            for k, v in value.items()
-        }
-    if isinstance(value, (list, tuple, set)):
-        return [_redact_value(item, extra_secrets) for item in value]
-    return redact_text(str(value), extra_secrets=extra_secrets)
+        return redact_text(str(value), extra_secrets=secrets)
+
+    if isinstance(value, (Mapping, list, tuple, set)):
+        if _depth >= _MAX_REDACT_DEPTH:
+            return redact_text(_safe_str(value), extra_secrets=secrets)
+        obj_id = id(value)
+        seen = set() if _seen is None else _seen
+        if obj_id in seen:
+            return "<CIRCULAR_REF>"
+        seen.add(obj_id)
+        try:
+            if isinstance(value, Mapping):
+                result: dict[str, Any] = {}
+                for k, v in value.items():
+                    redacted_key = redact_text(_safe_str(k), extra_secrets=secrets)
+                    unique_key = _unique_redacted_key(result, redacted_key)
+                    result[unique_key] = _redact_value(
+                        v, secrets, _depth=_depth + 1, _seen=seen
+                    )
+                return result
+            return [
+                _redact_value(item, secrets, _depth=_depth + 1, _seen=seen)
+                for item in value
+            ]
+        finally:
+            seen.discard(obj_id)
+
+    return redact_text(_safe_str(value), extra_secrets=secrets)
 
 
 def _installed_package_version(package_name: str) -> str | None:
@@ -304,7 +360,16 @@ def default_diagnostic_zip_path(
         if desktop is not None:
             target_dir = desktop
         else:
-            base = Path(fallback_dir) if fallback_dir else data_dir()
+            if fallback_dir is not None and (
+                not isinstance(fallback_dir, str) or fallback_dir.strip()
+            ):
+                base = (
+                    Path(fallback_dir.strip())
+                    if isinstance(fallback_dir, str)
+                    else Path(fallback_dir)
+                )
+            else:
+                base = data_dir()
             target_dir = base / "diag"
     return _unique_zip_path(target_dir, stem)
 
@@ -469,7 +534,7 @@ def _build_timeline_text(
     seq = 0
 
     for _, payload in ordered_actions:
-        text = payload.decode("utf-8", errors="replace")
+        text = payload.decode("utf-8", errors="replace").lstrip("\ufeff")
         for raw_line in text.splitlines():
             line = raw_line.strip()
             if not line:
@@ -547,7 +612,7 @@ def _build_timeline_text(
 
 
 def _write_zip_atomic(target_path: Path, entries: list[tuple[str, bytes]]) -> int:
-    """以临时文件 + 原子替换的方式写出 zip 归档，返回最终文件字节数。"""
+    """以临时文件 + fsync + 原子替换的方式写出 zip 归档，返回最终文件字节数。"""
     temporary_path: Path | None = None
     try:
         target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -558,15 +623,20 @@ def _write_zip_atomic(target_path: Path, entries: list[tuple[str, bytes]]) -> in
             delete=False,
         ) as temporary:
             temporary_path = Path(temporary.name)
-        with zipfile.ZipFile(temporary_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for arcname, payload in entries:
-                zf.writestr(arcname, payload)
+            with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for arcname, payload in entries:
+                    zf.writestr(arcname, payload)
+            temporary.flush()
+            with contextlib.suppress(OSError, ValueError):
+                os.fsync(temporary.fileno())
         size_bytes = temporary_path.stat().st_size
         os.replace(temporary_path, target_path)
+        temporary_path = None
         return size_bytes
     finally:
         if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                temporary_path.unlink(missing_ok=True)
 
 
 def export_diagnostic_zip(
@@ -673,7 +743,9 @@ def export_diagnostic_zip(
         "read_errors": sorted(read_errors),
         "files": ["summary.json", "timeline.txt", *log_names, *action_names],
     }
-    summary_bytes = json.dumps(summary, ensure_ascii=False, indent=2).encode("utf-8")
+    summary_bytes = json.dumps(
+        summary, ensure_ascii=False, indent=2, allow_nan=False
+    ).encode("utf-8")
 
     zip_entries: list[tuple[str, bytes]] = [
         ("summary.json", summary_bytes),

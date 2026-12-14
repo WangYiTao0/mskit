@@ -15,6 +15,7 @@ import datetime as dt
 import json
 import os
 import shutil
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -79,6 +80,7 @@ class ConfigStore:
     ) -> None:
         if not isinstance(defaults, dict):
             raise TypeError("defaults 必须是 dict 类型。")
+        self._lock = threading.RLock()
         self._defaults: dict[str, Any] = copy.deepcopy(defaults)
         if path is not None:
             self.path = Path(path)
@@ -92,46 +94,50 @@ class ConfigStore:
 
     def load(self) -> dict[str, Any]:
         """加载配置并与默认值递归深合并；文件不存在或损坏时安全回退到默认值。"""
-        if not self.path.exists():
-            return copy.deepcopy(self._defaults)
+        with self._lock:
+            if not self.path.exists():
+                return copy.deepcopy(self._defaults)
 
-        try:
-            raw = self.path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            _backup_corrupt_file(self.path)
-            return copy.deepcopy(self._defaults)
-        except OSError:
-            return copy.deepcopy(self._defaults)
+            try:
+                raw = self.path.read_text(encoding="utf-8-sig")
+            except UnicodeDecodeError:
+                _backup_corrupt_file(self.path)
+                return copy.deepcopy(self._defaults)
+            except OSError:
+                return copy.deepcopy(self._defaults)
 
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError:
-            _backup_corrupt_file(self.path)
-            return copy.deepcopy(self._defaults)
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                _backup_corrupt_file(self.path)
+                return copy.deepcopy(self._defaults)
 
-        if not isinstance(parsed, dict):
-            _backup_corrupt_file(self.path)
-            return copy.deepcopy(self._defaults)
+            if not isinstance(parsed, dict):
+                _backup_corrupt_file(self.path)
+                return copy.deepcopy(self._defaults)
 
-        return _deep_merge(self._defaults, parsed)
+            return _deep_merge(self._defaults, parsed)
 
     def save(self, data: dict[str, Any]) -> Path:
         """将配置字典原子写盘，返回配置文件路径。"""
         if not isinstance(data, dict):
             raise TypeError("配置数据必须是 dict 类型。")
-        return atomic_write_json(self.path, data)
+        with self._lock:
+            return atomic_write_json(self.path, data)
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
         """加载现有配置、深合并 ``patch`` 并原子写盘，返回最新完整配置。"""
         if not isinstance(patch, dict):
             raise TypeError("patch 必须是 dict 类型。")
-        current = self.load()
-        merged = _deep_merge(current, patch)
-        self.save(merged)
-        return merged
+        with self._lock:
+            current = self.load()
+            merged = _deep_merge(current, patch)
+            self.save(merged)
+            return merged
 
     def reset(self) -> dict[str, Any]:
         """一键恢复默认配置并原子写盘，返回默认配置深拷贝。"""
-        fresh = copy.deepcopy(self._defaults)
-        self.save(fresh)
-        return fresh
+        with self._lock:
+            fresh = copy.deepcopy(self._defaults)
+            self.save(fresh)
+            return fresh

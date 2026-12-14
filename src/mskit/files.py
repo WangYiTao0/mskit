@@ -80,19 +80,22 @@ def atomic_output(
     *,
     mode: str = "wb",
     encoding: str | None = "utf-8",
+    newline: str | None = "\n",
     suffix: str = ".tmp",
 ) -> Iterator[IO[Any]]:
     """原子输出上下文管理器：先写同目录临时文件，成功后再原子替换目标文件。
 
     - 正常退出时先执行 ``flush()`` 与 ``os.fsync()``，关闭后再 ``os.replace``；
+    - 文本模式默认使用 LF（``newline="\\n"``），保证 Windows/macOS/Linux 行尾一致；
     - 块内或替换过程中发生任何异常时自动删除临时文件；
-    - 若遇 ``PermissionError`` 或 Windows 文件占用错误（``winerror in (5, 32, 33)``），
-      转抛 :class:`FileBusyError` 并附带面向业务用户的中文提示。
+    - 仅在临时文件创建或替换阶段遇 ``PermissionError`` 或 Windows 文件占用错误
+      （``winerror in (5, 32, 33)``）时，转抛 :class:`FileBusyError` 并附带面向业务用户的
+      中文提示；用户代码块自身抛出的 ``PermissionError`` 原样透传，不误报为目标文件被占用。
     """
     target = Path(path)
     is_binary = "b" in mode
     tmp_path: Path | None = None
-    in_user_block = False
+    user_raised = False
 
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -103,16 +106,19 @@ def atomic_output(
             "suffix": suffix,
             "delete": False,
         }
-        if not is_binary and encoding is not None:
-            open_kwargs["encoding"] = encoding
+        if not is_binary:
+            if encoding is not None:
+                open_kwargs["encoding"] = encoding
+            if newline is not None:
+                open_kwargs["newline"] = newline
 
         with tempfile.NamedTemporaryFile(**open_kwargs) as tmp_file:
             tmp_path = Path(tmp_file.name)
-            in_user_block = True
             try:
                 yield tmp_file
-            finally:
-                in_user_block = False
+            except BaseException:
+                user_raised = True
+                raise
             if not tmp_file.closed:
                 tmp_file.flush()
                 with contextlib.suppress(OSError, ValueError):
@@ -121,7 +127,7 @@ def atomic_output(
         os.replace(tmp_path, target)
         tmp_path = None
     except OSError as exc:
-        if not in_user_block and _is_busy_oserror(exc):
+        if not user_raised and _is_busy_oserror(exc):
             raise FileBusyError(target) from exc
         raise
     finally:
@@ -138,10 +144,16 @@ def atomic_write_bytes(path: str | Path, data: bytes) -> Path:
     return target
 
 
-def atomic_write_text(path: str | Path, text: str, encoding: str = "utf-8") -> Path:
-    """以原子方式写入文本内容，返回目标路径。"""
+def atomic_write_text(
+    path: str | Path,
+    text: str,
+    encoding: str = "utf-8",
+    *,
+    newline: str | None = "\n",
+) -> Path:
+    """以原子方式写入文本内容（默认 LF 行尾），返回目标路径。"""
     target = Path(path)
-    with atomic_output(target, mode="w", encoding=encoding) as fh:
+    with atomic_output(target, mode="w", encoding=encoding, newline=newline) as fh:
         fh.write(text)
     return target
 

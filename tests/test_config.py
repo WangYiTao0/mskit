@@ -107,3 +107,43 @@ def test_config_store_save_update_and_reset(tmp_path: Path):
 
     with pytest.raises(TypeError):
         store.save(["not-a-dict"])  # type: ignore[arg-type]
+
+
+def test_config_store_loads_utf8_bom_without_treating_as_corrupt(tmp_path: Path):
+    cfg_path = tmp_path / "settings.json"
+    bom_payload = "\ufeff" + json.dumps({"theme": "dark", "export": {"auto_open": False}})
+    cfg_path.write_bytes(bom_payload.encode("utf-8"))
+
+    defaults = {"theme": "light", "export": {"auto_open": True, "indent": 2}}
+    store = ConfigStore(defaults, path=cfg_path)
+
+    loaded = store.load()
+    assert loaded == {"theme": "dark", "export": {"auto_open": False, "indent": 2}}
+    assert cfg_path.exists()
+    assert list(tmp_path.glob("settings.corrupt-*.json")) == []
+
+
+def test_config_store_concurrent_updates_do_not_lose_keys(tmp_path: Path):
+    import threading
+
+    cfg_path = tmp_path / "concurrent.json"
+    store = ConfigStore({"flags": {}}, path=cfg_path)
+    barrier = threading.Barrier(8)
+    errors: list[BaseException] = []
+
+    def _worker(idx: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            store.update({"flags": {f"k{idx}": idx}})
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert errors == []
+    final_cfg = store.load()
+    assert final_cfg["flags"] == {f"k{i}": i for i in range(8)}

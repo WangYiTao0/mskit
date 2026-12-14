@@ -303,3 +303,15 @@ def test_cleanup_preserves_newline_suffixed_filename(tmp_path, monkeypatch):
     assert cleanup_old_logs(tmp_path) == [normal]
     odd.unlink.assert_not_called()
     assert backing.read_text() == "keep"
+
+
+def test_read_log_file_handles_utf8_bom(tmp_path: Path):
+    log_path = tmp_path / "2026-12-08.log"
+    content = "2026-12-08 09:00:00 [信息] 导入任务\n    已完成 5 条\n"
+    log_path.write_bytes(b"\xef\xbb\xbf" + content.encode("utf-8"))
+
+    entries = read_log_file(log_path)
+    assert len(entries) == 1
+    assert entries[0]["level"] == "info"
+    assert entries[0]["run"] == "导入任务"
+    assert entries[0]["text"] == "已完成 5 条"

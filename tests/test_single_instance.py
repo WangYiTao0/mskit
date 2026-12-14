@@ -258,3 +258,13 @@ def test_msui_naming_contract_preserves_nonempty_id(app_id):
     seen = []
     assert not single_instance.acquire(app_id, acquire_lock=seen.append)
     assert seen == [app_id]
+
+
+@pytest.mark.parametrize("bad_id", ["../evil", "a/b", r"a\b", "foo\x00bar", "..", "x/../y"])
+def test_app_id_rejects_path_traversal_and_illegal_separators(bad_id: str):
+    with pytest.raises(ValueError, match="app_id"):
+        single_instance.acquire(bad_id)
+    with pytest.raises(ValueError, match="app_id"):
+        single_instance.mutex_name(bad_id)
+    with pytest.raises(ValueError, match="app_id"):
+        single_instance.lock_path(bad_id)

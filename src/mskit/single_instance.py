@@ -58,6 +58,10 @@ def _validate_app_id(app_id: str) -> str:
         )
     if not app_id.strip():
         raise ValueError("app_id 不能为空或纯空白：空 id 会导致不同小程序共用同一把单实例锁。")
+    if any(ch in app_id for ch in ("/", "\\", "\x00")) or ".." in app_id:
+        raise ValueError(
+            "app_id 不能包含路径分隔符（/、\\）、空字符或 '..'，以免触发路径穿越或导致系统锁名非法。"
+        )
     return app_id
 
 

@@ -107,3 +107,64 @@ def test_run_preflight_aggregates_and_catches_unexpected_exceptions():
     assert mixed_report.items[1].name == "_broken_check"
     assert "驱动加载失败" in mixed_report.items[1].message
     assert len(mixed_report.to_dict()["items"]) == 3
+
+
+def test_check_path_accessible_rejects_blank_string_instead_of_probing_cwd():
+    for raw in ("", "   "):
+        item = check_path_accessible(raw, name="导出目录")
+        assert item.ok is False
+        assert item.name == "导出目录"
+        assert "未配置" in item.message
+        assert item.hint != ""
+
+
+def test_check_tcp_reachable_validates_host_and_port_without_crashing():
+    blank_host = check_tcp_reachable("   ", 5432, name="内网库")
+    assert blank_host.ok is False
+    assert "不能为空" in blank_host.message
+
+    bad_port_str = check_tcp_reachable("127.0.0.1", "abc", name="内网库")  # type: ignore[arg-type]
+    assert bad_port_str.ok is False
+    assert "端口号无效" in bad_port_str.message
+
+    bad_port_bool = check_tcp_reachable("127.0.0.1", True, name="内网库")  # type: ignore[arg-type]
+    assert bad_port_bool.ok is False
+    assert "端口号无效" in bad_port_bool.message
+
+    for out_of_range in (0, -1, 65536):
+        item = check_tcp_reachable("127.0.0.1", out_of_range, name="内网库")
+        assert item.ok is False
+        assert "有效范围" in item.message
+
+
+def test_check_tcp_reachable_times_out_when_dns_or_connect_blocks(monkeypatch):
+    gate = threading.Event()
+
+    def _hanging_connect(_addr: tuple[str, int], timeout: float | None = None):
+        # 模拟 Windows/macOS 上 getaddrinfo DNS 阻塞，无视 socket timeout
+        gate.wait(timeout=2.0)
+        raise TimeoutError("late")
+
+    monkeypatch.setattr(socket, "create_connection", _hanging_connect)
+
+    started = time.monotonic()
+    item = check_tcp_reachable("db.internal", 5432, name="内网库", timeout_sec=0.05)
+    elapsed = time.monotonic() - started
+    gate.set()
+
+    assert item.ok is False
+    assert item.name == "内网库"
+    assert "超时" in item.message
+    assert elapsed < 0.8
+
+
+def test_run_preflight_handles_non_preflight_item_return():
+    def _bad_return():
+        return None
+
+    report = run_preflight([_bad_return])  # type: ignore[list-item]
+    assert report.ok is False
+    assert len(report.items) == 1
+    assert report.items[0].name == "_bad_return"
+    assert report.items[0].ok is False
+    assert "格式异常" in report.items[0].message

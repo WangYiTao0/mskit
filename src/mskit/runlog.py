@@ -285,7 +285,7 @@ class RunLog:
 def read_log_file(path: str | Path) -> list[dict]:
     """把一份日志文件读回为 ``[{"date", "time", "level", "run", "text"}, ...]``。"""
     entries: list[dict] = []
-    with Path(path).open(encoding="utf-8", newline="") as f:
+    with Path(path).open(encoding="utf-8-sig", newline="") as f:
         lines = [line.removesuffix("\r") for line in f.read().split("\n")]
     if lines and lines[-1] == "":
         lines.pop()
