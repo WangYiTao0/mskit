@@ -243,3 +243,29 @@ def test_actionlog_redacts_numeric_secrets_non_finite_floats_and_key_collisions(
     parsed = json.loads(raw.strip(), parse_constant=_forbid_constant)
     assert parsed["detail"]["nested"] == ["<REDACTED>", "NaN", "Infinity", "-Infinity"]
     assert parsed["detail"]["<REDACTED>-3"] == "v3"
+
+
+def test_read_action_log_file_handles_utf8_bom_and_invalid_bytes(tmp_path: Path):
+    log_file = tmp_path / "actions-2026-12-08.jsonl"
+    first = json.dumps({"ts": "2026-12-08T09:00:00+08:00", "action": "first_with_bom"}).encode(
+        "utf-8"
+    )
+    broken = b"\xff\xfe{not-valid-utf8-or-json\n"
+    second = json.dumps({"ts": "2026-12-08T09:01:00+08:00", "action": "second_ok"}).encode("utf-8")
+    log_file.write_bytes(b"\xef\xbb\xbf" + first + b"\n" + broken + second + b"\n")
+
+    records = read_action_log_file(log_file)
+    assert [r["action"] for r in records] == ["first_with_bom", "second_ok"]
+
+
+def test_action_log_record_survives_broken_str_object(tmp_path: Path):
+    class _BrokenStr:
+        def __str__(self) -> str:
+            raise RuntimeError("boom in __str__")
+
+    alog = ActionLog(log_dir=tmp_path, clock=lambda: dt.datetime(2026, 12, 8, 16, 0, 0))
+    entry = alog.record("inspect", detail={"obj": _BrokenStr()})
+    assert entry["detail"]["obj"] == "<_BrokenStr>"
+
+    entry2 = alog.record("inspect_direct", detail=_BrokenStr())  # type: ignore[arg-type]
+    assert entry2["detail"] == "<_BrokenStr>"

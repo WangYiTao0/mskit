@@ -886,3 +886,105 @@ def test_export_diagnostic_zip_reserves_action_budget_and_notes_truncation(tmp_p
     with zipfile.ZipFile(out_zip_trunc) as zf:
         timeline = zf.read("timeline.txt").decode("utf-8")
         assert timeline.splitlines()[0].startswith("[提示] 部分或全部操作日志因体积上限被裁剪")
+
+
+def test_collect_env_info_redacts_numeric_secrets_and_handles_nan_cycles_and_key_collision(
+    tmp_path: Path,
+):
+    cyc: dict[str, object] = {"label": "loop"}
+    cyc["self"] = cyc
+
+    info = collect_env_info(
+        app_id="pqpr",
+        app_version="1.0.0",
+        extra={
+            "emp_id": 88481234,
+            "score": 9527.5,
+            "safe_num": 42,
+            "nan_val": float("nan"),
+            "inf_val": float("inf"),
+            "neg_inf": float("-inf"),
+            "SECRET_KEY_1": "first",
+            "SECRET_KEY_2": "second",
+            "cycle": cyc,
+        },
+        extra_secrets=["88481234", "9527.5", "SECRET_KEY_1", "SECRET_KEY_2"],
+    )
+
+    extra = info["extra"]
+    assert extra["emp_id"] == "<REDACTED>"
+    assert extra["score"] == "<REDACTED>"
+    assert extra["safe_num"] == 42
+    assert extra["nan_val"] == "NaN"
+    assert extra["inf_val"] == "Infinity"
+    assert extra["neg_inf"] == "-Infinity"
+    assert extra["<REDACTED>"] == "first"
+    assert extra["<REDACTED>-2"] == "second"
+    assert extra["cycle"]["self"] == "<CIRCULAR_REF>"
+
+    # 验证 export_diagnostic_zip 可在含 NaN、循环引用与数字密钥时正常写出严格 JSON
+    out_zip = tmp_path / "hardened.zip"
+    export_diagnostic_zip(
+        out_zip,
+        app_id="pqpr",
+        app_version="1.0.0",
+        log_dir=tmp_path / "empty_logs",
+        extra_info={"emp_id": 88481234, "nan_val": float("nan"), "cycle": cyc},
+        extra_secrets=["88481234"],
+    )
+    with zipfile.ZipFile(out_zip) as zf:
+        raw_summary = zf.read("summary.json").decode("utf-8")
+        assert "88481234" not in raw_summary
+        json.loads(raw_summary, parse_constant=lambda c: (_ for _ in ()).throw(AssertionError(c)))
+
+
+def test_export_diagnostic_zip_handles_bom_action_log_and_blank_fallback_dir(
+    monkeypatch, tmp_path: Path
+):
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    action_file = log_dir / "actions-2026-12-08.jsonl"
+    bom_line = "\ufeff" + json.dumps(
+        {
+            "ts": "2026-12-08T09:00:00+08:00",
+            "source": "ui",
+            "action": "bom_first_action",
+            "status": "ok",
+        },
+        ensure_ascii=False,
+    )
+    action_file.write_bytes((bom_line + "\n").encode("utf-8"))
+
+    out_zip = tmp_path / "bom_diag.zip"
+    export_diagnostic_zip(out_zip, app_id="demo", app_version="1.0.0", log_dir=log_dir)
+    with zipfile.ZipFile(out_zip) as zf:
+        timeline = zf.read("timeline.txt").decode("utf-8")
+        assert "bom_first_action" in timeline
+
+    # 空白 fallback_dir 视作未设置，退回 data_dir() / "diag"
+    monkeypatch.delenv("MSKIT_DIAG_DIR", raising=False)
+    monkeypatch.setattr(diag_mod, "desktop_dir", lambda: None)
+    monkeypatch.setenv(DATA_DIR_ENV, str(tmp_path / "appdata"))
+    p = default_diagnostic_zip_path("demo", fallback_dir="   ", now=dt.datetime(2026, 12, 8, 9, 0))
+    assert p.parent == tmp_path / "appdata" / "diag"
+
+
+def test_write_zip_atomic_cleanup_oserror_does_not_mask_original_error(
+    monkeypatch, tmp_path: Path
+):
+    target = tmp_path / "out.zip"
+    replace_err = PermissionError("replace denied")
+
+    def _fail_replace(_src, _dst):
+        raise replace_err
+
+    def _fail_unlink(self, *args, **kwargs):
+        raise PermissionError("unlink denied")
+
+    monkeypatch.setattr(diag_mod.os, "replace", _fail_replace)
+    monkeypatch.setattr(Path, "unlink", _fail_unlink)
+
+    with pytest.raises(OSError, match="诊断包") as exc_info:
+        export_diagnostic_zip(target, app_id="demo", app_version="1.0.0", log_dir=tmp_path)
+
+    assert exc_info.value.__cause__ is replace_err

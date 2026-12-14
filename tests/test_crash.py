@@ -180,3 +180,21 @@ def test_child_keyboard_interrupt_passes_original_args(monkeypatch):
     assert calls == [args]
     assert reports == []
     assert runlog.since()["lines"] == []
+
+
+def test_crash_hook_survives_exception_with_broken_str(monkeypatch, tmp_path):
+    class _BrokenExc(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError("str exploded")
+
+    runlog = RunLog(log_dir=tmp_path)
+    reports = []
+    exc = _BrokenExc()
+    with install_exception_hooks(runlog, on_error=reports.append, app_name="测试工具"):
+        sys.excepthook(_BrokenExc, exc, None)
+
+    assert len(reports) == 1
+    assert reports[0].exc_type == "_BrokenExc"
+    assert reports[0].exc_message == "<_BrokenExc>"
+    assert "测试工具" in reports[0].user_message
+    assert len(runlog.since()["lines"]) == 1

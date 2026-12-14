@@ -91,7 +91,7 @@ def read_action_log_file(path: str | Path) -> list[dict[str, Any]]:
     空行与无法解析为 JSON 对象的损坏行会被安全跳过，避免异常中断排查流程。
     """
     records: list[dict[str, Any]] = []
-    with Path(path).open(encoding="utf-8", newline="") as stream:
+    with Path(path).open(encoding="utf-8-sig", errors="replace", newline="") as stream:
         for raw_line in stream:
             line = raw_line.strip()
             if not line:
@@ -120,6 +120,13 @@ def _truncate_text(text: str, max_chars: int) -> str:
     if max_chars <= len(_TRUNCATE_SUFFIX):
         return text[:max_chars]
     return text[: max_chars - len(_TRUNCATE_SUFFIX)] + _TRUNCATE_SUFFIX
+
+
+def _safe_str(value: Any) -> str:
+    try:
+        return str(value)
+    except Exception:  # noqa: BLE001 - 任意异常对象不得中断操作日志记录
+        return f"<{type(value).__name__}>"
 
 
 def _sanitize_text(text: str, *, max_chars: int, extra_secrets: tuple[str, ...]) -> str:
@@ -160,7 +167,7 @@ def _sanitize_detail(
     if isinstance(value, PurePath):
         return _sanitize_text(str(value), max_chars=max_chars, extra_secrets=extra_secrets)
     if depth >= _MAX_DETAIL_DEPTH:
-        return _sanitize_text(str(value), max_chars=max_chars, extra_secrets=extra_secrets)
+        return _sanitize_text(_safe_str(value), max_chars=max_chars, extra_secrets=extra_secrets)
     if isinstance(value, Mapping):
         sanitized_dict: dict[str, Any] = {}
         for idx, (k, v) in enumerate(value.items()):
@@ -169,7 +176,7 @@ def _sanitize_detail(
                 sanitized_dict[trunc_key] = f"已省略其余 {len(value) - idx} 项"
                 break
             raw_key = _sanitize_text(
-                str(k), max_chars=_SHORT_FIELD_MAX_CHARS, extra_secrets=extra_secrets
+                _safe_str(k), max_chars=_SHORT_FIELD_MAX_CHARS, extra_secrets=extra_secrets
             )
             key = _unique_dict_key(sanitized_dict, raw_key)
             sanitized_dict[key] = _sanitize_detail(
@@ -187,7 +194,7 @@ def _sanitize_detail(
         if len(items) > _MAX_DETAIL_ITEMS:
             sanitized_list.append(f"…[已省略其余 {len(items) - _MAX_DETAIL_ITEMS} 项]")
         return sanitized_list
-    return _sanitize_text(str(value), max_chars=max_chars, extra_secrets=extra_secrets)
+    return _sanitize_text(_safe_str(value), max_chars=max_chars, extra_secrets=extra_secrets)
 
 
 def _normalize_duration_ms(duration_ms: int | float | None) -> int | None:
@@ -276,7 +283,7 @@ class ActionLog:
             )
         else:
             clean_detail = _sanitize_text(
-                str(detail),
+                _safe_str(detail),
                 max_chars=self._max_str_length,
                 extra_secrets=self._extra_secrets,
             )

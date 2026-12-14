@@ -177,3 +177,37 @@ def test_open_path_dispatches_when_interactive(tmp_path: Path, monkeypatch):
     # 覆盖内部异常静默降级
     monkeypatch.setattr(files.Path, "resolve", lambda _self: (_ for _ in ()).throw(OSError("boom")))
     assert open_path(sample) is False
+
+
+def test_atomic_output_does_not_misclassify_user_block_permission_error(tmp_path: Path):
+    target = tmp_path / "export.csv"
+    target.write_text("old\n", encoding="utf-8")
+
+    with pytest.raises(PermissionError) as exc_info, atomic_output(target, mode="w") as fh:
+        fh.write("partial\n")
+        raise PermissionError(13, "读取来源文件无权限", "source.csv")
+
+    assert not isinstance(exc_info.value, FileBusyError)
+    assert "读取来源文件无权限" in str(exc_info.value)
+    assert target.read_text(encoding="utf-8") == "old\n"
+    assert [p.name for p in tmp_path.iterdir()] == ["export.csv"]
+
+
+def test_atomic_output_and_json_preserve_lf_newlines(tmp_path: Path, monkeypatch):
+    captured_kwargs: list[dict[str, object]] = []
+    real_ntf = files.tempfile.NamedTemporaryFile
+
+    def _spy_ntf(*args, **kwargs):
+        captured_kwargs.append(dict(kwargs))
+        return real_ntf(*args, **kwargs)
+
+    monkeypatch.setattr(files.tempfile, "NamedTemporaryFile", _spy_ntf)
+
+    txt_path = atomic_write_text(tmp_path / "lf.txt", "line1\nline2\n")
+    json_path = atomic_write_json(tmp_path / "lf.json", {"a": 1, "b": "中文"})
+
+    assert captured_kwargs[0].get("newline") == "\n"
+    assert captured_kwargs[1].get("newline") == "\n"
+    assert b"\r\n" not in txt_path.read_bytes()
+    assert b"\r\n" not in json_path.read_bytes()
+    assert json_path.read_bytes().endswith(b"\n")
