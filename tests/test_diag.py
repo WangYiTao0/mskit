@@ -988,3 +988,57 @@ def test_write_zip_atomic_cleanup_oserror_does_not_mask_original_error(
         export_diagnostic_zip(target, app_id="demo", app_version="1.0.0", log_dir=tmp_path)
 
     assert exc_info.value.__cause__ is replace_err
+
+
+def test_collect_env_info_and_export_query_home_and_user_once_without_stale_cache(
+    monkeypatch, tmp_path: Path
+):
+    counts = {"home": 0, "user": 0}
+    env = {"home": Path("/srv/profiles/staff_alpha"), "user": "staff_alpha"}
+
+    def fake_home(cls) -> Path:
+        counts["home"] += 1
+        return env["home"]
+
+    def fake_getuser() -> str:
+        counts["user"] += 1
+        return env["user"]
+
+    monkeypatch.setattr(Path, "home", classmethod(fake_home))
+    monkeypatch.setattr(getpass, "getuser", fake_getuser)
+    monkeypatch.setenv("USER", "staff_alpha")
+    monkeypatch.setenv("USERNAME", "")
+
+    extra = {f"f_{i}": f"{env['home']}/f_{i}.txt staff_alpha SEC-123" for i in range(20)}
+    extra["nested"] = {"emp_id": 10086, "items": ["staff_alpha", "SEC-123"]}
+
+    info = collect_env_info("pqpr", "1.0.0", extra=extra, extra_secrets=["SEC-123", "10086"])
+    assert counts == {"home": 1, "user": 1}
+    assert info["extra"]["f_0"] == "<USER_HOME>/f_0.txt <USER> <REDACTED>"
+    assert info["extra"]["nested"]["emp_id"] == "<REDACTED>"
+
+    # 切换环境后无跨调用脏缓存，且 export_diagnostic_zip 同样只查询一次
+    env["home"], env["user"] = Path("/srv/profiles/staff_beta"), "staff_beta"
+    monkeypatch.setenv("USER", "staff_beta")
+    counts["home"] = counts["user"] = 0
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    for day in ("2026-12-07", "2026-12-08"):
+        (log_dir / f"{day}.log").write_text(
+            f"{day} 09:00:00 [告警]\n    /srv/profiles/staff_beta/a.txt staff_beta\n",
+            encoding="utf-8",
+        )
+    out_zip = tmp_path / "once.zip"
+    export_diagnostic_zip(
+        out_zip,
+        app_id="pqpr",
+        app_version="1.0.0",
+        log_dir=log_dir,
+        extra_info={"owner": "staff_beta", "path": "/srv/profiles/staff_beta/doc.txt"},
+    )
+    assert counts == {"home": 1, "user": 1}
+    with zipfile.ZipFile(out_zip) as zf:
+        summary = json.loads(zf.read("summary.json").decode("utf-8"))
+        assert summary["env"]["extra"] == {"owner": "<USER>", "path": "<USER_HOME>/doc.txt"}
+        assert "staff_beta" not in zf.read("logs/2026-12-08.log").decode("utf-8")

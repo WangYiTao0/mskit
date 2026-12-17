@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path, PurePath
 from typing import Any
 
-from mskit.diag import redact_text
+from mskit.diag import _build_text_redactor, _normalize_extra_secrets, _TextRedactor
 
 __all__ = [
     "ACTION_LOG_FILE_RE",
@@ -129,8 +129,8 @@ def _safe_str(value: Any) -> str:
         return f"<{type(value).__name__}>"
 
 
-def _sanitize_text(text: str, *, max_chars: int, extra_secrets: tuple[str, ...]) -> str:
-    redacted = redact_text(text, extra_secrets=extra_secrets)
+def _sanitize_text(text: str, *, max_chars: int, redactor: _TextRedactor) -> str:
+    redacted = redactor(text)
     return _truncate_text(redacted, max_chars)
 
 
@@ -147,7 +147,7 @@ def _sanitize_detail(
     value: Any,
     *,
     max_chars: int,
-    extra_secrets: tuple[str, ...],
+    redactor: _TextRedactor,
     depth: int = 0,
 ) -> Any:
     if value is None or isinstance(value, bool):
@@ -157,17 +157,17 @@ def _sanitize_detail(
             return "NaN"
         return "Infinity" if value > 0 else "-Infinity"
     if isinstance(value, (int, float)):
-        if extra_secrets:
+        if redactor.secrets:
             text_val = str(value)
-            if redact_text(text_val, extra_secrets=extra_secrets) != text_val:
+            if redactor(text_val) != text_val:
                 return "<REDACTED>"
         return value
     if isinstance(value, str):
-        return _sanitize_text(value, max_chars=max_chars, extra_secrets=extra_secrets)
+        return _sanitize_text(value, max_chars=max_chars, redactor=redactor)
     if isinstance(value, PurePath):
-        return _sanitize_text(str(value), max_chars=max_chars, extra_secrets=extra_secrets)
+        return _sanitize_text(str(value), max_chars=max_chars, redactor=redactor)
     if depth >= _MAX_DETAIL_DEPTH:
-        return _sanitize_text(_safe_str(value), max_chars=max_chars, extra_secrets=extra_secrets)
+        return _sanitize_text(_safe_str(value), max_chars=max_chars, redactor=redactor)
     if isinstance(value, Mapping):
         sanitized_dict: dict[str, Any] = {}
         for idx, (k, v) in enumerate(value.items()):
@@ -176,25 +176,25 @@ def _sanitize_detail(
                 sanitized_dict[trunc_key] = f"已省略其余 {len(value) - idx} 项"
                 break
             raw_key = _sanitize_text(
-                _safe_str(k), max_chars=_SHORT_FIELD_MAX_CHARS, extra_secrets=extra_secrets
+                _safe_str(k), max_chars=_SHORT_FIELD_MAX_CHARS, redactor=redactor
             )
             key = _unique_dict_key(sanitized_dict, raw_key)
             sanitized_dict[key] = _sanitize_detail(
-                v, max_chars=max_chars, extra_secrets=extra_secrets, depth=depth + 1
+                v, max_chars=max_chars, redactor=redactor, depth=depth + 1
             )
         return sanitized_dict
     if isinstance(value, (list, tuple, set)):
         items = list(value)
         sanitized_list = [
             _sanitize_detail(
-                item, max_chars=max_chars, extra_secrets=extra_secrets, depth=depth + 1
+                item, max_chars=max_chars, redactor=redactor, depth=depth + 1
             )
             for item in items[:_MAX_DETAIL_ITEMS]
         ]
         if len(items) > _MAX_DETAIL_ITEMS:
             sanitized_list.append(f"…[已省略其余 {len(items) - _MAX_DETAIL_ITEMS} 项]")
         return sanitized_list
-    return _sanitize_text(_safe_str(value), max_chars=max_chars, extra_secrets=extra_secrets)
+    return _sanitize_text(_safe_str(value), max_chars=max_chars, redactor=redactor)
 
 
 def _normalize_duration_ms(duration_ms: int | float | None) -> int | None:
@@ -226,7 +226,7 @@ class ActionLog:
         self._pending_writes: deque[tuple[dt.date, str]] = deque()
         self._entries: deque[dict[str, Any]] = deque(maxlen=max(1, int(max_entries)))
         self._max_str_length = max(32, int(max_str_length))
-        self._extra_secrets = tuple(extra_secrets)
+        self._extra_secrets = _normalize_extra_secrets(extra_secrets)
         self._clock = clock
         self.log_dir = Path(log_dir) if log_dir is not None else None
         self.retention_days = int(retention_days)
@@ -252,25 +252,26 @@ class ActionLog:
         detail: dict[str, Any] | str | None = None,
     ) -> dict[str, Any]:
         """记录一条操作日志并尽力落盘，写入失败时静默降级绝不抛异常。"""
+        redactor = _build_text_redactor(normalized_secrets=self._extra_secrets)
         clean_source = _sanitize_text(
             str(source).strip() or "ui",
             max_chars=_SHORT_FIELD_MAX_CHARS,
-            extra_secrets=self._extra_secrets,
+            redactor=redactor,
         )
         clean_action = _sanitize_text(
             str(action).strip(),
             max_chars=_SHORT_FIELD_MAX_CHARS,
-            extra_secrets=self._extra_secrets,
+            redactor=redactor,
         )
         clean_target = _sanitize_text(
             str(target).strip(),
             max_chars=_SHORT_FIELD_MAX_CHARS,
-            extra_secrets=self._extra_secrets,
+            redactor=redactor,
         )
         clean_status = _sanitize_text(
             str(status).strip() or "ok",
             max_chars=_SHORT_FIELD_MAX_CHARS,
-            extra_secrets=self._extra_secrets,
+            redactor=redactor,
         )
         clean_duration = _normalize_duration_ms(duration_ms)
         if detail is None:
@@ -279,13 +280,13 @@ class ActionLog:
             clean_detail = _sanitize_detail(
                 detail,
                 max_chars=self._max_str_length,
-                extra_secrets=self._extra_secrets,
+                redactor=redactor,
             )
         else:
             clean_detail = _sanitize_text(
                 _safe_str(detail),
                 max_chars=self._max_str_length,
-                extra_secrets=self._extra_secrets,
+                redactor=redactor,
             )
 
         with self._lock:
