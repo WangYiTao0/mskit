@@ -4,6 +4,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 from mskit.paths import DATA_DIR_ENV, data_dir, desktop_dir, logs_dir
 
 
@@ -161,3 +163,38 @@ def test_desktop_dir_windows_falls_back_to_home_desktop_on_api_failure(monkeypat
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
 
     assert desktop_dir() == fallback_desktop
+
+
+@pytest.mark.parametrize("failing_dll", ["shell32", "ole32"])
+@pytest.mark.parametrize("exc_type", [OSError, AttributeError])
+def test_desktop_dir_windows_falls_back_when_dll_load_fails(
+    monkeypatch, tmp_path: Path, failing_dll: str, exc_type: type[Exception]
+):
+    import ctypes
+    from types import SimpleNamespace
+
+    fake_home = tmp_path / "win_home"
+    fallback_desktop = fake_home / "Desktop"
+    fallback_desktop.mkdir(parents=True)
+
+    class BrokenWinDLL:
+        @property
+        def shell32(self):
+            if failing_dll == "shell32":
+                raise exc_type("shell32 unavailable")
+            return SimpleNamespace(SHGetKnownFolderPath=lambda *args: -1)
+
+        @property
+        def ole32(self):
+            if failing_dll == "ole32":
+                raise exc_type("ole32 unavailable")
+            return SimpleNamespace(CoTaskMemFree=lambda ptr: None)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "windll", BrokenWinDLL(), raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    assert desktop_dir() == fallback_desktop
+
+    fallback_desktop.rmdir()
+    assert desktop_dir() is None
