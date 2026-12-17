@@ -566,7 +566,7 @@ def _build_timeline_text(
             seq += 1
 
     for _, payload in ordered_logs:
-        text = payload.decode("utf-8", errors="replace")
+        text = payload.decode("utf-8", errors="replace").lstrip("\ufeff")
         current_ts: str | None = None
         current_prefix: str = ""
         current_body: list[str] = []
@@ -589,7 +589,10 @@ def _build_timeline_text(
             if match:
                 _flush_log_event()
                 date_str, time_str, label, run_name = match.groups()
-                current_ts = f"{date_str} {time_str}"
+                ts_norm = _normalize_timeline_ts(f"{date_str} {time_str}")
+                if ts_norm is None:
+                    continue
+                current_ts = ts_norm
                 run_suffix = f" {run_name.strip()}" if run_name and run_name.strip() else ""
                 current_prefix = f"{current_ts} [日志][{label}]{run_suffix}"
                 current_body = []
