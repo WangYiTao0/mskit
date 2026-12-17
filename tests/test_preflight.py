@@ -168,3 +168,48 @@ def test_run_preflight_handles_non_preflight_item_return():
     assert report.items[0].name == "_bad_return"
     assert report.items[0].ok is False
     assert "格式异常" in report.items[0].message
+
+
+def test_check_tcp_reachable_rejects_float_overflow_and_keeps_int_str():
+    class _OverflowPort:
+        def __int__(self) -> int:
+            raise OverflowError("port overflow")
+
+    for bad_port in (float("inf"), float("-inf"), float("nan"), 80.9, None, _OverflowPort()):
+        item = check_tcp_reachable("127.0.0.1", bad_port, name="内网库")  # type: ignore[arg-type]
+        assert item.ok is False
+        assert item.name == "内网库"
+        assert "端口号无效" in item.message
+        assert item.hint != ""
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+
+        ok_item = check_tcp_reachable("127.0.0.1", str(port), name="字符串端口", timeout_sec=1.0)  # type: ignore[arg-type]
+        assert ok_item.ok is True
+        assert ok_item.name == "字符串端口"
+
+
+def test_check_path_accessible_handles_none_non_path_and_broken_pathlike():
+    class _BytesPathLike:
+        def __fspath__(self) -> bytes:
+            return b"/tmp/demo"
+
+    class _ValueErrorPathLike:
+        def __fspath__(self) -> str:
+            raise ValueError("bad path")
+
+    none_item = check_path_accessible(None, name="配置目录")  # type: ignore[arg-type]
+    assert none_item.ok is False
+    assert none_item.name == "配置目录"
+    assert "未配置" in none_item.message
+    assert none_item.hint != ""
+
+    for bad_path in (123, _BytesPathLike(), _ValueErrorPathLike()):
+        item = check_path_accessible(bad_path, name="配置目录")  # type: ignore[arg-type]
+        assert item.ok is False
+        assert item.name == "配置目录"
+        assert "路径无效" in item.message
+        assert item.hint != ""
