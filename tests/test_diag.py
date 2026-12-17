@@ -15,6 +15,7 @@ import pytest
 import mskit.diag as diag_mod
 from mskit.actionlog import ActionLog
 from mskit.diag import (
+    DIAG_DIR_ENV,
     DiagnosticResult,
     collect_env_info,
     default_diagnostic_zip_path,
@@ -24,6 +25,12 @@ from mskit.diag import (
 )
 from mskit.paths import DATA_DIR_ENV
 from mskit.runlog import RunLog
+
+
+@pytest.fixture(autouse=True)
+def _isolate_diag_dir_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """隔离外部 MSKIT_DIAG_DIR，避免默认路径测试受调用环境影响。"""
+    monkeypatch.delenv(DIAG_DIR_ENV, raising=False)
 
 
 def test_redact_text_masks_paths_usernames_and_extra_secrets(monkeypatch):
@@ -468,7 +475,6 @@ def test_multiple_logs_share_input_read_budget(tmp_path, monkeypatch, file_size)
 def test_default_diagnostic_zip_path_prefers_desktop_and_avoids_same_second_collision(
     monkeypatch, tmp_path: Path
 ):
-    monkeypatch.delenv("MSKIT_DIAG_DIR", raising=False)
     fake_desktop = tmp_path / "Desktop"
     fake_desktop.mkdir()
     monkeypatch.setattr(diag_mod, "desktop_dir", lambda: fake_desktop)
@@ -962,7 +968,6 @@ def test_export_diagnostic_zip_handles_bom_action_log_and_blank_fallback_dir(
         assert "bom_first_action" in timeline
 
     # 空白 fallback_dir 视作未设置，退回 data_dir() / "diag"
-    monkeypatch.delenv("MSKIT_DIAG_DIR", raising=False)
     monkeypatch.setattr(diag_mod, "desktop_dir", lambda: None)
     monkeypatch.setenv(DATA_DIR_ENV, str(tmp_path / "appdata"))
     p = default_diagnostic_zip_path("demo", fallback_dir="   ", now=dt.datetime(2026, 12, 8, 9, 0))
