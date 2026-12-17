@@ -48,20 +48,21 @@ def _windows_known_desktop_dir() -> Path | None:
         return None
     guid = _GUID.from_buffer_copy(uuid.UUID(_FOLDERID_DESKTOP_STR).bytes_le)
     ptr = ctypes.c_void_p()
-    sh_get_known_folder_path = windll.shell32.SHGetKnownFolderPath
-    co_task_mem_free = windll.ole32.CoTaskMemFree
-    with contextlib.suppress(AttributeError, TypeError):
-        sh_get_known_folder_path.argtypes = [
-            ctypes.POINTER(_GUID),
-            ctypes.c_uint32,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-        sh_get_known_folder_path.restype = ctypes.c_int32
-    with contextlib.suppress(AttributeError, TypeError):
-        co_task_mem_free.argtypes = [ctypes.c_void_p]
-        co_task_mem_free.restype = None
+    co_task_mem_free = None
     try:
+        sh_get_known_folder_path = windll.shell32.SHGetKnownFolderPath
+        co_task_mem_free = windll.ole32.CoTaskMemFree
+        with contextlib.suppress(AttributeError, TypeError):
+            sh_get_known_folder_path.argtypes = [
+                ctypes.POINTER(_GUID),
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            sh_get_known_folder_path.restype = ctypes.c_int32
+        with contextlib.suppress(AttributeError, TypeError):
+            co_task_mem_free.argtypes = [ctypes.c_void_p]
+            co_task_mem_free.restype = None
         hr = sh_get_known_folder_path(
             ctypes.byref(guid),
             ctypes.c_uint32(0),
@@ -75,7 +76,7 @@ def _windows_known_desktop_dir() -> Path | None:
     except Exception:  # noqa: BLE001 - 桌面解析失败时安全降级，绝不抛异常
         return None
     finally:
-        if ptr.value:
+        if ptr.value and co_task_mem_free is not None:
             with contextlib.suppress(Exception):
                 co_task_mem_free(ptr)
 
