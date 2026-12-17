@@ -269,3 +269,52 @@ def test_action_log_record_survives_broken_str_object(tmp_path: Path):
 
     entry2 = alog.record("inspect_direct", detail=_BrokenStr())  # type: ignore[arg-type]
     assert entry2["detail"] == "<_BrokenStr>"
+
+
+def test_actionlog_record_queries_home_and_user_once_and_normalizes_extra_secrets(
+    monkeypatch, tmp_path: Path
+):
+    counts = {"home": 0, "user": 0}
+    env = {"home": Path("/srv/profiles/staff_alpha"), "user": "staff_alpha"}
+
+    def fake_home(cls) -> Path:
+        counts["home"] += 1
+        return env["home"]
+
+    def fake_getuser() -> str:
+        counts["user"] += 1
+        return env["user"]
+
+    monkeypatch.setattr(Path, "home", classmethod(fake_home))
+    monkeypatch.setattr(getpass, "getuser", fake_getuser)
+    monkeypatch.setenv("USER", "staff_alpha")
+    monkeypatch.setenv("USERNAME", "")
+
+    alog = ActionLog(
+        log_dir=tmp_path,
+        extra_secrets=["TOKEN", "TOKEN-LONG-123", "TOKEN", "", "   ", "100860"],
+        clock=lambda: dt.datetime(2026, 12, 8, 17, 0, 0),
+    )
+    assert alog._extra_secrets == ("TOKEN-LONG-123", "100860", "TOKEN")
+
+    detail = {f"k_{i}": f"{env['home']}/f_{i}.txt staff_alpha TOKEN-LONG-123" for i in range(20)}
+    detail["emp_id"] = 100860
+    entry = alog.record("batch_run", target="staff_alpha/job", detail=detail)
+    assert counts == {"home": 1, "user": 1}
+    assert entry["target"] == "<USER>/job"
+    assert entry["detail"]["k_0"] == "<USER_HOME>/f_0.txt <USER> <REDACTED>"
+    assert entry["detail"]["emp_id"] == "<REDACTED>"
+
+    # 切换环境后立即生效，无跨调用脏缓存
+    env["home"], env["user"] = Path("/srv/profiles/staff_beta"), "staff_beta"
+    monkeypatch.setenv("USER", "staff_beta")
+    counts["home"] = counts["user"] = 0
+
+    entry2 = alog.record(
+        "batch_run_2",
+        target="staff_beta/job",
+        detail={"path": "/srv/profiles/staff_beta/out.xlsx", "user": "staff_beta"},
+    )
+    assert counts == {"home": 1, "user": 1}
+    assert entry2["target"] == "<USER>/job"
+    assert entry2["detail"] == {"path": "<USER_HOME>/out.xlsx", "user": "<USER>"}

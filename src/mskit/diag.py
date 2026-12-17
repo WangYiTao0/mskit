@@ -131,6 +131,61 @@ def _collect_custom_home_variants() -> list[str]:
     return sorted((v for v in variants if v), key=len, reverse=True)
 
 
+def _normalize_extra_secrets(extra_secrets: Iterable[str]) -> tuple[str, ...]:
+    """过滤空白、去重并按长度降序规范化额外敏感词。"""
+    return tuple(
+        sorted(
+            {str(item) for item in extra_secrets if item is not None and str(item).strip()},
+            key=len,
+            reverse=True,
+        )
+    )
+
+
+@dataclass(slots=True, frozen=True)
+class _TextRedactor:
+    """单次调用作用域内的脱敏器快照，预编译环境路径与用户名正则。"""
+
+    custom_home_patterns: tuple[re.Pattern[str], ...]
+    secrets: tuple[str, ...]
+    username_patterns: tuple[re.Pattern[str], ...]
+
+    def __call__(self, text: str) -> str:
+        if not text:
+            return text
+        result = _redact_standard_homes(text)
+        for pattern in self.custom_home_patterns:
+            result = pattern.sub("<USER_HOME>", result)
+        for secret in self.secrets:
+            result = result.replace(secret, "<REDACTED>")
+        for pattern in self.username_patterns:
+            result = pattern.sub("<USER>", result)
+        return result
+
+
+def _build_text_redactor(
+    extra_secrets: Iterable[str] = (),
+    *,
+    normalized_secrets: tuple[str, ...] | None = None,
+) -> _TextRedactor:
+    """构造仅在单次调用内复用的脱敏器快照（不做跨调用全局缓存）。"""
+    return _TextRedactor(
+        custom_home_patterns=tuple(
+            re.compile(rf"{re.escape(v)}(?![A-Za-z0-9_.-])", re.IGNORECASE)
+            for v in _collect_custom_home_variants()
+        ),
+        secrets=(
+            normalized_secrets
+            if normalized_secrets is not None
+            else _normalize_extra_secrets(extra_secrets)
+        ),
+        username_patterns=tuple(
+            re.compile(rf"(?<![A-Za-z0-9_]){re.escape(u)}(?![A-Za-z0-9_])", re.IGNORECASE)
+            for u in _collect_system_usernames()
+        ),
+    )
+
+
 def redact_text(text: str, extra_secrets: Iterable[str] = ()) -> str:
     """对文本中的用户主目录路径、系统用户名与额外敏感词做脱敏替换。
 
@@ -141,32 +196,7 @@ def redact_text(text: str, extra_secrets: Iterable[str] = ()) -> str:
     """
     if not text:
         return text
-
-    result = _redact_standard_homes(text)
-
-    for home_variant in _collect_custom_home_variants():
-        pattern = re.compile(
-            rf"{re.escape(home_variant)}(?![A-Za-z0-9_.-])",
-            re.IGNORECASE,
-        )
-        result = pattern.sub("<USER_HOME>", result)
-
-    secrets = sorted(
-        {str(item) for item in extra_secrets if item is not None and str(item).strip()},
-        key=len,
-        reverse=True,
-    )
-    for secret in secrets:
-        result = result.replace(secret, "<REDACTED>")
-
-    for username in _collect_system_usernames():
-        pattern = re.compile(
-            rf"(?<![A-Za-z0-9_]){re.escape(username)}(?![A-Za-z0-9_])",
-            re.IGNORECASE,
-        )
-        result = pattern.sub("<USER>", result)
-
-    return result
+    return _build_text_redactor(extra_secrets)(text)
 
 
 _MAX_REDACT_DEPTH = 16
@@ -194,9 +224,10 @@ def _redact_value(
     *,
     _depth: int = 0,
     _seen: set[int] | None = None,
+    _redactor: _TextRedactor | None = None,
 ) -> Any:
     """递归把任意结构转换成可 JSON 序列化且完成脱敏的值（防数字密钥泄露、NaN 与循环引用）。"""
-    secrets = extra_secrets if isinstance(extra_secrets, tuple) else tuple(extra_secrets)
+    redactor = _redactor if _redactor is not None else _build_text_redactor(extra_secrets)
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, float) and not math.isfinite(value):
@@ -204,19 +235,19 @@ def _redact_value(
             return "NaN"
         return "Infinity" if value > 0 else "-Infinity"
     if isinstance(value, (int, float)):
-        if secrets:
+        if redactor.secrets:
             text_val = str(value)
-            if redact_text(text_val, extra_secrets=secrets) != text_val:
+            if redactor(text_val) != text_val:
                 return "<REDACTED>"
         return value
     if isinstance(value, str):
-        return redact_text(value, extra_secrets=secrets)
+        return redactor(value)
     if isinstance(value, PurePath):
-        return redact_text(str(value), extra_secrets=secrets)
+        return redactor(str(value))
 
     if isinstance(value, (Mapping, list, tuple, set)):
         if _depth >= _MAX_REDACT_DEPTH:
-            return redact_text(_safe_str(value), extra_secrets=secrets)
+            return redactor(_safe_str(value))
         obj_id = id(value)
         seen = set() if _seen is None else _seen
         if obj_id in seen:
@@ -226,20 +257,20 @@ def _redact_value(
             if isinstance(value, Mapping):
                 result: dict[str, Any] = {}
                 for k, v in value.items():
-                    redacted_key = redact_text(_safe_str(k), extra_secrets=secrets)
+                    redacted_key = redactor(_safe_str(k))
                     unique_key = _unique_redacted_key(result, redacted_key)
                     result[unique_key] = _redact_value(
-                        v, secrets, _depth=_depth + 1, _seen=seen
+                        v, _depth=_depth + 1, _seen=seen, _redactor=redactor
                     )
                 return result
             return [
-                _redact_value(item, secrets, _depth=_depth + 1, _seen=seen)
+                _redact_value(item, _depth=_depth + 1, _seen=seen, _redactor=redactor)
                 for item in value
             ]
         finally:
             seen.discard(obj_id)
 
-    return redact_text(_safe_str(value), extra_secrets=secrets)
+    return redactor(_safe_str(value))
 
 
 def _installed_package_version(package_name: str) -> str | None:
@@ -247,6 +278,29 @@ def _installed_package_version(package_name: str) -> str | None:
         return importlib.metadata.version(package_name)
     except importlib.metadata.PackageNotFoundError:
         return None
+
+
+def _collect_env_info_with_redactor(
+    app_id: str,
+    app_version: str,
+    extra: dict[str, Any] | None,
+    redactor: _TextRedactor,
+) -> dict[str, Any]:
+    from mskit import get_version
+
+    info: dict[str, Any] = {
+        "app_id": redactor(str(app_id)),
+        "app_version": redactor(str(app_version)),
+        "mskit_version": get_version(),
+        "msui_version": _installed_package_version("msui"),
+        "python_version": std_platform.python_version(),
+        "platform": redactor(std_platform.platform()),
+        "frozen": bool(getattr(sys, "frozen", False)),
+        "generated_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    if extra is not None:
+        info["extra"] = _redact_value(extra, _redactor=redactor)
+    return info
 
 
 def collect_env_info(
@@ -257,22 +311,8 @@ def collect_env_info(
     extra_secrets: Iterable[str] = (),
 ) -> dict[str, Any]:
     """采集应用与运行环境摘要，并对文本字段执行脱敏处理。"""
-    from mskit import get_version
-
-    extra_secrets = tuple(extra_secrets)
-    info: dict[str, Any] = {
-        "app_id": redact_text(str(app_id), extra_secrets=extra_secrets),
-        "app_version": redact_text(str(app_version), extra_secrets=extra_secrets),
-        "mskit_version": get_version(),
-        "msui_version": _installed_package_version("msui"),
-        "python_version": std_platform.python_version(),
-        "platform": redact_text(std_platform.platform(), extra_secrets=extra_secrets),
-        "frozen": bool(getattr(sys, "frozen", False)),
-        "generated_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
-    }
-    if extra is not None:
-        info["extra"] = _redact_value(extra, extra_secrets=extra_secrets)
-    return info
+    redactor = _build_text_redactor(extra_secrets)
+    return _collect_env_info_with_redactor(app_id, app_version, extra, redactor)
 
 
 def _select_recent_dated_files(
@@ -435,7 +475,7 @@ def _collect_redacted_files(
     selected_paths: list[Path],
     *,
     arc_prefix: str,
-    secrets_tuple: tuple[str, ...],
+    redactor: _TextRedactor,
     remaining: int,
     remaining_read_bytes: int,
     partially_truncated: list[str],
@@ -474,7 +514,7 @@ def _collect_redacted_files(
             if not separator:
                 raw_bytes = b""
         raw_text = raw_bytes.decode("utf-8", errors="replace")
-        redacted_bytes = redact_text(raw_text, extra_secrets=secrets_tuple).encode("utf-8")
+        redacted_bytes = redactor(raw_text).encode("utf-8")
         if not source_truncated and len(redacted_bytes) <= remaining:
             included.append((arcname, redacted_bytes))
             remaining -= len(redacted_bytes)
@@ -526,7 +566,7 @@ def _build_timeline_text(
     ordered_logs: list[tuple[str, bytes]],
     ordered_actions: list[tuple[str, bytes]],
     *,
-    secrets_tuple: tuple[str, ...],
+    redactor: _TextRedactor,
     actions_truncated: bool = False,
 ) -> str:
     """合并操作日志与运行日志中的告警/失败条目，按时间正序输出最近 200 条可读时间线。"""
@@ -608,7 +648,7 @@ def _build_timeline_text(
     events.sort(key=lambda item: (item[0], item[1]))
     recent_events = events[-_TIMELINE_MAX_ENTRIES:]
     timeline = header + "\n".join(line for _, _, line in recent_events) + "\n"
-    return redact_text(timeline, extra_secrets=secrets_tuple)
+    return redactor(timeline)
 
 
 def _write_zip_atomic(target_path: Path, entries: list[tuple[str, bytes]]) -> int:
@@ -659,7 +699,7 @@ def export_diagnostic_zip(
     - 若日志总大小超出 ``max_bytes``，优先保留最新日志并在 ``summary.json`` 说明裁剪情况；
     - 传入 ``reveal=True`` 时尽力在系统文件管理器中高亮选中生成的诊断包（无头/测试环境不弹窗）。
     """
-    secrets_tuple = tuple(extra_secrets)
+    redactor = _build_text_redactor(extra_secrets)
     target_path = (
         Path(output_path) if output_path is not None else default_diagnostic_zip_path(app_id)
     )
@@ -685,7 +725,7 @@ def export_diagnostic_zip(
     included_logs, logs_truncated, logs_rem, logs_rem_read = _collect_redacted_files(
         selected_logs,
         arc_prefix="logs",
-        secrets_tuple=secrets_tuple,
+        redactor=redactor,
         remaining=logs_budget,
         remaining_read_bytes=logs_budget,
         partially_truncated=partially_truncated,
@@ -697,7 +737,7 @@ def export_diagnostic_zip(
     included_actions, actions_truncated, _, _ = _collect_redacted_files(
         selected_actions,
         arc_prefix="actions",
-        secrets_tuple=secrets_tuple,
+        redactor=redactor,
         remaining=actions_budget,
         remaining_read_bytes=actions_read_budget,
         partially_truncated=partially_truncated,
@@ -715,15 +755,15 @@ def export_diagnostic_zip(
     timeline_bytes = _build_timeline_text(
         ordered_logs,
         ordered_actions,
-        secrets_tuple=secrets_tuple,
+        redactor=redactor,
         actions_truncated=actions_truncated,
     ).encode("utf-8")
 
-    env_info = collect_env_info(
+    env_info = _collect_env_info_with_redactor(
         app_id=app_id,
         app_version=app_version,
         extra=extra_info,
-        extra_secrets=secrets_tuple,
+        redactor=redactor,
     )
     summary = {
         "env": env_info,
