@@ -988,3 +988,55 @@ def test_write_zip_atomic_cleanup_oserror_does_not_mask_original_error(
         export_diagnostic_zip(target, app_id="demo", app_version="1.0.0", log_dir=tmp_path)
 
     assert exc_info.value.__cause__ is replace_err
+
+
+def test_export_diagnostic_zip_handles_bom_run_log_first_line(tmp_path: Path):
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    run_log = log_dir / "2026-12-08.log"
+    content = (
+        "\ufeff2026-12-08 09:00:01 [失败] sync_job\n"
+        "    首行带 BOM 的失败日志正文\n"
+        "2026-12-08 09:00:05 [告警]\n"
+        "    后续告警正文\n"
+    )
+    run_log.write_bytes(content.encode("utf-8"))
+
+    out_zip = tmp_path / "bom_runlog.zip"
+    export_diagnostic_zip(out_zip, app_id="demo", app_version="1.0.0", log_dir=log_dir)
+
+    with zipfile.ZipFile(out_zip) as zf:
+        lines = [line for line in zf.read("timeline.txt").decode("utf-8").splitlines() if line]
+        assert len(lines) == 2
+        assert lines[0] == "2026-12-08 09:00:01 [日志][失败] sync_job: 首行带 BOM 的失败日志正文"
+        assert lines[1] == "2026-12-08 09:00:05 [日志][告警]: 后续告警正文"
+
+
+def test_export_diagnostic_zip_invalid_run_log_timestamps_do_not_crowd_out_timeline(
+    tmp_path: Path,
+):
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    run_log = log_dir / "2026-12-08.log"
+
+    base = dt.datetime(2026, 12, 8, 8, 0, 0)
+    chunks = []
+    for i in range(200):
+        ts = (base + dt.timedelta(seconds=i)).strftime("%Y-%m-%d %H:%M:%S")
+        chunks.append(f"{ts} [失败] valid_{i:03d}\n    normal_body_{i:03d}\n")
+
+    # 注入非法日期头（含字典序大于正常年份的 9999-99-99 与不存在日期 2026-02-30）
+    chunks.append("9999-99-99 99:99:99 [失败] bad_future\n    should_not_appear_future\n")
+    chunks.append("2026-02-30 10:00:00 [告警] bad_feb\n    should_not_appear_feb\n")
+    run_log.write_text("".join(chunks), encoding="utf-8")
+
+    out_zip = tmp_path / "bad_runlog_ts.zip"
+    export_diagnostic_zip(out_zip, app_id="demo", app_version="1.0.0", log_dir=log_dir)
+
+    with zipfile.ZipFile(out_zip) as zf:
+        lines = [line for line in zf.read("timeline.txt").decode("utf-8").splitlines() if line]
+        assert len(lines) == 200
+        assert "valid_000" in lines[0]
+        assert "valid_199" in lines[-1]
+        assert "should_not_appear" not in "\n".join(lines)
+        assert all("bad_future" not in line and "bad_feb" not in line for line in lines)
