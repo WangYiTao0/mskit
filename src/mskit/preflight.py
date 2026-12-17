@@ -122,7 +122,8 @@ def _probe_path_sync(target: Path, *, writable: bool) -> tuple[bool, str, str]:
 
     try:
         if target.is_dir():
-            os.listdir(target)
+            with os.scandir(target) as it:
+                next(it, None)
             if writable:
                 _probe_directory_writable(target)
                 return (True, f"目录可读可写：{target}", "")
