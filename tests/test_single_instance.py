@@ -18,6 +18,16 @@ from mskit import single_instance
 posix_only = pytest.mark.skipif(os.name != "posix", reason="flock 锁文件是 POSIX 侧实现")
 
 
+@pytest.fixture(autouse=True)
+def _release_held_locks(monkeypatch: pytest.MonkeyPatch):
+    """隔离并释放每个用例期间持有的临时锁句柄，避免泄漏到解释器退出阶段。"""
+    monkeypatch.setattr(single_instance, "_held", [])
+    try:
+        yield
+    finally:
+        single_instance._release_held()
+
+
 def _real_posix_acquire(tmp_path: Path):
     return lambda app_id: single_instance._acquire_posix(tmp_path / f"{app_id}.lock")
 
@@ -83,23 +93,79 @@ def _child(lock: Path, hold_seconds: float) -> subprocess.Popen[str]:
 @posix_only
 def test_two_processes_only_one_gets_lock_and_lock_releases_on_exit(tmp_path: Path):
     lock = tmp_path / "child.lock"
-    first = _child(lock, hold_seconds=30)
-    try:
-        assert first.stdout is not None
-        assert first.stdout.readline().strip() == "GOT"
+    with _child(lock, hold_seconds=30) as first:
+        try:
+            assert first.stdout is not None
+            assert first.stdout.readline().strip() == "GOT"
 
-        second = _child(lock, hold_seconds=0)
-        assert second.stdout is not None
-        assert second.stdout.readline().strip() == "BLOCKED"
-        second.wait(timeout=10)
-    finally:
-        first.kill()
-        first.wait(timeout=10)
+            with _child(lock, hold_seconds=0) as second:
+                assert second.stdout is not None
+                assert second.stdout.readline().strip() == "BLOCKED"
+                second.wait(timeout=10)
+        finally:
+            first.kill()
+            first.wait(timeout=10)
 
-    after = _child(lock, hold_seconds=0)
-    assert after.stdout is not None
-    assert after.stdout.readline().strip() == "GOT"
-    after.wait(timeout=10)
+    with _child(lock, hold_seconds=0) as after:
+        assert after.stdout is not None
+        assert after.stdout.readline().strip() == "GOT"
+        after.wait(timeout=10)
+
+
+def test_release_held_closes_handles_and_tolerates_non_closeable_or_failing():
+    closed: list[str] = []
+
+    class _GoodHandle:
+        def close(self) -> None:
+            closed.append("good")
+
+    class _BrokenHandle:
+        def close(self) -> None:
+            closed.append("broken")
+            raise OSError("模拟关闭失败")
+
+    single_instance._held.extend(
+        [
+            _GoodHandle(),
+            12345,  # Windows 整数句柄
+            object(),  # 无 close 方法的测试桩对象
+            types.SimpleNamespace(close="not-callable"),
+            _BrokenHandle(),
+        ]
+    )
+
+    single_instance._release_held()
+
+    assert single_instance._held == []
+    assert closed == ["broken", "good"]
+
+
+@posix_only
+def test_posix_lock_exits_without_resource_warning(tmp_path: Path):
+    lock = tmp_path / "atexit.lock"
+    src = str(Path(single_instance.__file__).resolve().parent.parent)
+    code = textwrap.dedent(
+        f"""
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, {src!r})
+        from mskit import single_instance
+        ok = single_instance.acquire(
+            "atexit-check",
+            acquire_lock=lambda _a: single_instance._acquire_posix(Path({str(lock)!r})),
+        )
+        assert ok is True
+        """
+    )
+    res = subprocess.run(
+        [sys.executable, "-X", "dev", "-W", "error::ResourceWarning", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "ResourceWarning" not in res.stderr
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="命名 mutex 只有 Windows 有")
