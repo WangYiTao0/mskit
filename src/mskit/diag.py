@@ -483,15 +483,15 @@ def _collect_redacted_files(
         truncated = True
         if remaining > len(_TRUNCATION_BANNER):
             tail = _valid_utf8_tail(redacted_bytes, remaining - len(_TRUNCATION_BANNER))
-            payload = _TRUNCATION_BANNER + tail
+            payload = _TRUNCATION_BANNER + tail if tail else b""
         else:
             payload = _valid_utf8_tail(redacted_bytes, remaining)
         if payload:
             included.append((arcname, payload))
             partially_truncated.append(arcname)
+            remaining = 0
         else:
             omitted_files.append(arcname)
-        remaining = 0
 
     return included, truncated, remaining, remaining_read_bytes
 
@@ -566,7 +566,7 @@ def _build_timeline_text(
             seq += 1
 
     for _, payload in ordered_logs:
-        text = payload.decode("utf-8", errors="replace")
+        text = payload.decode("utf-8", errors="replace").lstrip("\ufeff")
         current_ts: str | None = None
         current_prefix: str = ""
         current_body: list[str] = []
