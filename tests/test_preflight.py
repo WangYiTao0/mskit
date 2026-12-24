@@ -1,10 +1,13 @@
 """mskit.preflight 单元测试：路径可达/可写、超时防卡死、TCP 探针与聚合容错。"""
 from __future__ import annotations
 
+import errno
 import socket
 import threading
 import time
 from pathlib import Path
+
+import pytest
 
 from mskit import preflight
 from mskit.preflight import (
@@ -68,9 +71,13 @@ def test_check_tcp_reachable_success_and_failure():
         assert ok_item.ok is True
         assert ok_item.name == "本地测试服务"
 
-    # 端口关闭后应返回失败与人话建议
+    # 端口关闭后应返回失败与人话建议，不泄露英文 strerror 或异常类名
     fail_item = check_tcp_reachable("127.0.0.1", port, name="已关闭服务", timeout_sec=1.0)
     assert fail_item.ok is False
+    assert "拒绝连接" in fail_item.message
+    assert "Connection refused" not in fail_item.message
+    assert "ConnectionRefusedError" not in fail_item.message
+    assert "OSError" not in fail_item.message
     assert fail_item.hint != ""
 
 
@@ -168,3 +175,153 @@ def test_run_preflight_handles_non_preflight_item_return():
     assert report.items[0].name == "_bad_return"
     assert report.items[0].ok is False
     assert "格式异常" in report.items[0].message
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_cn", "forbidden_tokens"),
+    [
+        (
+            OSError(errno.EACCES, "Permission denied"),
+            "没有访问权限",
+            ("Permission denied", "PermissionError", "OSError"),
+        ),
+        (
+            OSError(errno.ENOSPC, "No space left on device"),
+            "磁盘空间不足",
+            ("No space left on device", "OSError"),
+        ),
+        (
+            OSError(errno.EROFS, "Read-only file system"),
+            "只读",
+            ("Read-only file system", "OSError"),
+        ),
+        (
+            OSError(errno.EIO, "Input/output error"),
+            "读写出错",
+            ("Input/output error", "OSError"),
+        ),
+        (
+            OSError("unknown raw failure"),
+            "文件系统访问异常",
+            ("unknown raw failure", "OSError"),
+        ),
+    ],
+)
+def test_check_path_accessible_translates_os_errors_to_plain_chinese(
+    tmp_path: Path,
+    monkeypatch,
+    exc: OSError,
+    expected_cn: str,
+    forbidden_tokens: tuple[str, ...],
+):
+    def _raise_exists(_self: Path) -> bool:
+        raise exc
+
+    monkeypatch.setattr(Path, "exists", _raise_exists)
+
+    item = check_path_accessible(tmp_path, name="共享目录")
+    assert item.ok is False
+    assert expected_cn in item.message
+    for token in forbidden_tokens:
+        assert token not in item.message
+
+
+def test_check_path_accessible_writable_disk_full_and_unexpected_exception(
+    tmp_path: Path,
+    monkeypatch,
+):
+    def _raise_enospc(_directory: Path) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(preflight, "_probe_directory_writable", _raise_enospc)
+
+    # 目标文件不存在但父目录磁盘满
+    parent_full = check_path_accessible(tmp_path / "new.xlsx", name="导出路径", writable=True)
+    assert parent_full.ok is False
+    assert "磁盘空间不足" in parent_full.message
+    assert "No space left on device" not in parent_full.message
+    assert "OSError" not in parent_full.message
+
+    # 目标目录本身磁盘满
+    dir_full = check_path_accessible(tmp_path, name="导出目录", writable=True)
+    assert dir_full.ok is False
+    assert "磁盘空间不足" in dir_full.message
+    assert "No space left on device" not in dir_full.message
+    assert "OSError" not in dir_full.message
+
+    # 线程兜底遇到非 OSError 时也不泄露英文异常信息
+    def _raise_value_error(_target: Path, *, writable: bool):
+        raise ValueError("embedded null byte")
+
+    monkeypatch.setattr(preflight, "_probe_path_sync", _raise_value_error)
+    unexpected = check_path_accessible(tmp_path, name="异常路径")
+    assert unexpected.ok is False
+    assert "系统未能完成路径检测" in unexpected.message
+    assert "embedded null byte" not in unexpected.message
+    assert "ValueError" not in unexpected.message
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_cn", "forbidden_tokens"),
+    [
+        (
+            ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused"),
+            "拒绝连接",
+            ("Connection refused", "ConnectionRefusedError", "OSError"),
+        ),
+        (
+            PermissionError(errno.EACCES, "Permission denied"),
+            "防火墙或系统权限拦截",
+            ("Permission denied", "PermissionError", "OSError"),
+        ),
+        (
+            OSError(errno.ENETUNREACH, "Network is unreachable"),
+            "当前网络不可达",
+            ("Network is unreachable", "OSError"),
+        ),
+        (
+            OSError(errno.EHOSTUNREACH, "No route to host"),
+            "无法到达目标主机",
+            ("No route to host", "OSError"),
+        ),
+        (
+            ConnectionResetError(errno.ECONNRESET, "Connection reset by peer"),
+            "连接被对方重置",
+            ("Connection reset by peer", "ConnectionResetError", "OSError"),
+        ),
+        (
+            OSError("socket boom"),
+            "网络连接异常",
+            ("socket boom", "OSError"),
+        ),
+    ],
+)
+def test_check_tcp_reachable_translates_socket_errors_to_plain_chinese(
+    monkeypatch,
+    exc: OSError,
+    expected_cn: str,
+    forbidden_tokens: tuple[str, ...],
+):
+    def _raise_connect(_addr: tuple[str, int], timeout: float | None = None):
+        raise exc
+
+    monkeypatch.setattr(socket, "create_connection", _raise_connect)
+
+    item = check_tcp_reachable("10.0.0.1", 5432, name="内网库", timeout_sec=0.5)
+    assert item.ok is False
+    assert expected_cn in item.message
+    for token in forbidden_tokens:
+        assert token not in item.message
+
+
+def test_check_tcp_reachable_unexpected_exception_hides_raw_english(monkeypatch):
+    def _raise_runtime(_addr: tuple[str, int], timeout: float | None = None):
+        raise RuntimeError("raw socket state error")
+
+    monkeypatch.setattr(socket, "create_connection", _raise_runtime)
+
+    item = check_tcp_reachable("10.0.0.1", 5432, name="内网库", timeout_sec=0.5)
+    assert item.ok is False
+    assert "系统未能完成网络检测" in item.message
+    assert "raw socket state error" not in item.message
+    assert "RuntimeError" not in item.message

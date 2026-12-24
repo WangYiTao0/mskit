@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import errno
 import math
 import os
 import socket
@@ -63,6 +64,84 @@ class PreflightReport:
         }
 
 
+def _errno_set(*names: str) -> frozenset[int]:
+    return frozenset(
+        value
+        for name in names
+        if isinstance((value := getattr(errno, name, None)), int)
+    )
+
+
+_ERRNO_PERMISSION = _errno_set("EACCES", "EPERM")
+_ERRNO_DISK_FULL = _errno_set("ENOSPC", "EDQUOT")
+_ERRNO_BUSY = _errno_set("EBUSY", "ETXTBSY")
+_ERRNO_NET_UNREACH = _errno_set("ENETUNREACH", "ENETDOWN", "WSAENETUNREACH", "WSAENETDOWN")
+_ERRNO_HOST_UNREACH = _errno_set("EHOSTUNREACH", "EHOSTDOWN", "WSAEHOSTUNREACH", "WSAEHOSTDOWN")
+_ERRNO_PATH_NET = _ERRNO_NET_UNREACH | _ERRNO_HOST_UNREACH | _errno_set(
+    "ENOTCONN", "ECONNRESET", "ECONNABORTED", "ETIMEDOUT"
+)
+_ERRNO_CONN_REFUSED = _errno_set("ECONNREFUSED", "WSAECONNREFUSED")
+_ERRNO_CONN_RESET = _errno_set("ECONNRESET", "WSAECONNRESET")
+_ERRNO_CONN_ABORTED = _errno_set("ECONNABORTED", "WSAECONNABORTED")
+_ERRNO_TIMED_OUT = _errno_set("ETIMEDOUT", "WSAETIMEDOUT")
+_ERRNO_BAD_ADDR = _errno_set("EADDRNOTAVAIL", "EINVAL", "WSAEADDRNOTAVAIL", "WSAEINVAL")
+
+
+def _describe_path_error(exc: OSError, *, writable: bool = False) -> str:
+    """把路径探针遇到的常见 OSError 翻成中文原因，不泄露英文 strerror 或异常类名。"""
+    err = exc.errno
+    winerr = getattr(exc, "winerror", None)
+
+    if isinstance(exc, PermissionError) or err in _ERRNO_PERMISSION:
+        return "没有写入权限" if writable else "没有访问权限"
+    if isinstance(exc, FileNotFoundError) or err == errno.ENOENT:
+        return "路径不存在或已被移除"
+    if isinstance(exc, IsADirectoryError) or err == errno.EISDIR:
+        return "目标路径是文件夹而非文件"
+    if isinstance(exc, NotADirectoryError) or err == errno.ENOTDIR:
+        return "上级路径不是有效目录"
+    if isinstance(exc, FileExistsError) or err == errno.EEXIST:
+        return "同名文件或目录已存在"
+    if err in _ERRNO_DISK_FULL or winerr == 112:
+        return "磁盘空间不足"
+    if err == errno.EROFS:
+        return "所在位置只读"
+    if err in _ERRNO_BUSY or winerr in (32, 33):
+        return "文件或目录正被其他程序占用"
+    if err == errno.ENAMETOOLONG:
+        return "路径或文件名过长"
+    if err == errno.EINVAL:
+        return "路径格式无效"
+    if err == errno.EIO:
+        return "磁盘或共享盘读写出错"
+    if err in _ERRNO_PATH_NET or winerr in (53, 67):
+        return "网络连接中断或共享盘不可达"
+    return "文件系统访问异常"
+
+
+def _describe_tcp_error(exc: OSError) -> str:
+    """把 TCP 探测遇到的常见 OSError 翻成中文原因，不泄露英文 strerror 或异常类名。"""
+    err = exc.errno
+
+    if isinstance(exc, ConnectionRefusedError) or err in _ERRNO_CONN_REFUSED:
+        return "目标端口拒绝连接，服务可能未启动"
+    if isinstance(exc, TimeoutError) or err in _ERRNO_TIMED_OUT:
+        return "连接超时，目标主机未响应"
+    if isinstance(exc, ConnectionResetError) or err in _ERRNO_CONN_RESET:
+        return "连接被对方重置"
+    if isinstance(exc, ConnectionAbortedError) or err in _ERRNO_CONN_ABORTED:
+        return "连接被意外中断"
+    if err in _ERRNO_NET_UNREACH:
+        return "当前网络不可达"
+    if err in _ERRNO_HOST_UNREACH:
+        return "无法到达目标主机"
+    if isinstance(exc, PermissionError) or err in _ERRNO_PERMISSION:
+        return "网络访问被防火墙或系统权限拦截"
+    if err in _ERRNO_BAD_ADDR:
+        return "目标地址或端口不可用"
+    return "网络连接异常"
+
+
 def _normalize_timeout(timeout_sec: float, default: float = 3.0) -> float:
     try:
         value = float(timeout_sec)
@@ -91,7 +170,7 @@ def _probe_path_sync(target: Path, *, writable: bool) -> tuple[bool, str, str]:
     except OSError as exc:
         return (
             False,
-            f"无法访问路径：{target}（{exc.strerror or type(exc).__name__}）",
+            f"无法访问路径：{target}（{_describe_path_error(exc, writable=writable)}）",
             "请检查路径是否正确，以及网络共享盘或 VPN 是否已正常连接。",
         )
 
@@ -111,7 +190,7 @@ def _probe_path_sync(target: Path, *, writable: bool) -> tuple[bool, str, str]:
             except OSError as exc:
                 return (
                     False,
-                    f"目标父目录不可写：{parent}（{exc.strerror or type(exc).__name__}）",
+                    f"目标父目录不可写：{parent}（{_describe_path_error(exc, writable=True)}）",
                     "请确认目标路径所在目录已创建且磁盘空间充足。",
                 )
         return (
@@ -145,7 +224,7 @@ def _probe_path_sync(target: Path, *, writable: bool) -> tuple[bool, str, str]:
     except OSError as exc:
         return (
             False,
-            f"路径检查失败：{target}（{exc.strerror or type(exc).__name__}）",
+            f"路径检查失败：{target}（{_describe_path_error(exc, writable=writable)}）",
             "请检查网络共享盘、磁盘空间及访问权限后重试。",
         )
 
@@ -178,11 +257,11 @@ def check_path_accessible(
     def _worker() -> None:
         try:
             result_box.append(_probe_path_sync(target, writable=writable))
-        except Exception as exc:  # noqa: BLE001 - 线程内兜底，绝不让未捕获异常溜出
+        except Exception:  # noqa: BLE001 - 线程内兜底，绝不让未捕获异常溜出
             result_box.append(
                 (
                     False,
-                    f"路径检查异常：{target}（{exc}）",
+                    f"路径检查异常：{target}（系统未能完成路径检测）",
                     "请检查路径及网络共享盘状态后重试。",
                 )
             )
@@ -286,15 +365,15 @@ def check_tcp_reachable(
             result_box.append(
                 (
                     False,
-                    f"无法连接到 {clean_host}:{port_int}（{exc.strerror or type(exc).__name__}）",
+                    f"无法连接到 {clean_host}:{port_int}（{_describe_tcp_error(exc)}）",
                     "请确认目标服务已启动、端口号正确且未被防火墙拦截。",
                 )
             )
-        except Exception as exc:  # noqa: BLE001 - 线程内兜底，绝不让未捕获异常溜出
+        except Exception:  # noqa: BLE001 - 线程内兜底，绝不让未捕获异常溜出
             result_box.append(
                 (
                     False,
-                    f"网络连接检查异常：{clean_host}:{port_int}（{exc}）",
+                    f"网络连接检查异常：{clean_host}:{port_int}（系统未能完成网络检测）",
                     "请检查网络配置或稍后重试。",
                 )
             )
