@@ -269,3 +269,77 @@ def test_action_log_record_survives_broken_str_object(tmp_path: Path):
 
     entry2 = alog.record("inspect_direct", detail=_BrokenStr())  # type: ignore[arg-type]
     assert entry2["detail"] == "<_BrokenStr>"
+
+    entry3 = alog.record(
+        _BrokenStr(),  # type: ignore[arg-type]
+        source=_BrokenStr(),  # type: ignore[arg-type]
+        target=_BrokenStr(),  # type: ignore[arg-type]
+        status=_BrokenStr(),  # type: ignore[arg-type]
+    )
+    assert entry3["action"] == "<_BrokenStr>"
+    assert entry3["source"] == "<_BrokenStr>"
+    assert entry3["target"] == "<_BrokenStr>"
+    assert entry3["status"] == "<_BrokenStr>"
+
+    fe1 = alog.record_frontend_error(
+        _BrokenStr(),  # type: ignore[arg-type]
+        target=_BrokenStr(),  # type: ignore[arg-type]
+        detail=_BrokenStr(),  # type: ignore[arg-type]
+    )
+    assert fe1["target"] == "<_BrokenStr>"
+    assert fe1["detail"] == "<_BrokenStr>\n<_BrokenStr>"
+
+    fe2 = alog.record_frontend_error(
+        _BrokenStr(),  # type: ignore[arg-type]
+        detail={"message": _BrokenStr(), "other": _BrokenStr()},
+    )
+    assert fe2["detail"] == {"message": "<_BrokenStr>", "other": "<_BrokenStr>"}
+
+
+def test_actionlog_none_fields_fallback_to_defaults(tmp_path: Path):
+    alog = ActionLog(log_dir=tmp_path, clock=lambda: dt.datetime(2026, 12, 8, 17, 0, 0))
+    entry = alog.record(None, source=None, target=None, status=None)
+    assert entry["source"] == "ui"
+    assert entry["action"] == ""
+    assert entry["target"] == ""
+    assert entry["status"] == "ok"
+
+    fe = alog.record_frontend_error(None, target=None)
+    assert fe["source"] == "frontend"
+    assert fe["target"] == ""
+    assert fe["status"] == "error"
+    assert fe["detail"] == ""
+
+    raw = (tmp_path / "actions-2026-12-08.jsonl").read_text(encoding="utf-8")
+    assert "None" not in raw
+
+
+def test_actionlog_record_frontend_error_preserves_explicit_message():
+    alog = ActionLog(clock=lambda: dt.datetime(2026, 12, 8, 18, 0, 0))
+
+    e1 = alog.record_frontend_error(
+        "渲染超时",
+        target="DataTable",
+        detail={"message": "内部次级消息", "component": "Grid"},
+    )
+    assert e1["detail"] == {
+        "message": "渲染超时",
+        "detail_message": "内部次级消息",
+        "component": "Grid",
+    }
+
+    e2 = alog.record_frontend_error(
+        "渲染超时",
+        detail={"message": "渲染超时", "component": "Grid"},
+    )
+    assert e2["detail"] == {"message": "渲染超时", "component": "Grid"}
+
+    e3 = alog.record_frontend_error(
+        "渲染超时",
+        detail={"message": "内部次级消息", "detail_message": "已有字段"},
+    )
+    assert e3["detail"] == {
+        "message": "渲染超时",
+        "detail_message-2": "内部次级消息",
+        "detail_message": "已有字段",
+    }
