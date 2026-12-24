@@ -238,13 +238,32 @@ class RunLog:
         """序号 ``seq`` 之后的变化（JSON 可序列化）。"""
         seq = int(seq or 0)
         with self._lock:
-            lines = [dict(line) for line in self._lines if line["seq"] > seq]
-            runs = [
-                {k: v for k, v in run.items() if k != "rev"}
-                for run in self._runs.values()
-                if run["rev"] > seq
-            ]
-            return {"lines": lines, "runs": runs, "last": self._seq}
+            last = self._seq
+            if seq >= last:
+                return {"lines": [], "runs": [], "last": last}
+            if seq <= 0:
+                lines = [dict(line) for line in self._lines]
+                runs = [
+                    {k: v for k, v in run.items() if k != "rev"}
+                    for run in self._runs.values()
+                ]
+                return {"lines": lines, "runs": runs, "last": last}
+
+            lines: list[dict] = []
+            for line in reversed(self._lines):
+                if line["seq"] <= seq:
+                    break
+                lines.append(dict(line))
+            lines.reverse()
+
+            runs: list[dict] = []
+            for run in reversed(self._runs.values()):
+                if run["rev"] <= seq:
+                    break
+                runs.append({k: v for k, v in run.items() if k != "rev"})
+            runs.reverse()
+
+            return {"lines": lines, "runs": runs, "last": last}
 
     # ---- 落文件 ----
 
