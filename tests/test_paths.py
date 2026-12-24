@@ -161,3 +161,48 @@ def test_desktop_dir_windows_falls_back_to_home_desktop_on_api_failure(monkeypat
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
 
     assert desktop_dir() == fallback_desktop
+
+
+def test_desktop_dir_windows_falls_back_when_dll_load_or_symbol_fails(monkeypatch, tmp_path: Path):
+    import ctypes
+    from types import SimpleNamespace
+
+    class _Shell32LoadError:
+        @property
+        def shell32(self):
+            raise OSError("shell32.dll load failed")
+
+        ole32 = SimpleNamespace(CoTaskMemFree=lambda ptr: None)
+
+    class _Ole32LoadError:
+        shell32 = SimpleNamespace(SHGetKnownFolderPath=lambda *args: -1)
+
+        @property
+        def ole32(self):
+            raise OSError("ole32.dll load failed")
+
+    broken_windlls = [
+        _Shell32LoadError(),
+        _Ole32LoadError(),
+        SimpleNamespace(shell32=SimpleNamespace(), ole32=SimpleNamespace(CoTaskMemFree=lambda ptr: None)),
+        SimpleNamespace(shell32=SimpleNamespace(SHGetKnownFolderPath=lambda *args: -1), ole32=SimpleNamespace()),
+    ]
+
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    # 存在 ~/Desktop 时安全降级返回 ~/Desktop
+    home_with_desktop = tmp_path / "home_with_desktop"
+    fallback_desktop = home_with_desktop / "Desktop"
+    fallback_desktop.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home_with_desktop))
+    for fake_windll in broken_windlls:
+        monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+        assert desktop_dir() == fallback_desktop
+
+    # 不存在 ~/Desktop 时安全降级返回 None
+    home_without_desktop = tmp_path / "home_without_desktop"
+    home_without_desktop.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home_without_desktop))
+    for fake_windll in broken_windlls:
+        monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+        assert desktop_dir() is None
