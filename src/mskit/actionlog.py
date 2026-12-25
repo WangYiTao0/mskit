@@ -129,6 +129,12 @@ def _safe_str(value: Any) -> str:
         return f"<{type(value).__name__}>"
 
 
+def _normalize_short_field(value: Any, *, default: str = "") -> str:
+    if value is None:
+        return default
+    return _safe_str(value).strip() or default
+
+
 def _sanitize_text(text: str, *, max_chars: int, extra_secrets: tuple[str, ...]) -> str:
     redacted = redact_text(text, extra_secrets=extra_secrets)
     return _truncate_text(redacted, max_chars)
@@ -158,14 +164,14 @@ def _sanitize_detail(
         return "Infinity" if value > 0 else "-Infinity"
     if isinstance(value, (int, float)):
         if extra_secrets:
-            text_val = str(value)
+            text_val = _safe_str(value)
             if redact_text(text_val, extra_secrets=extra_secrets) != text_val:
                 return "<REDACTED>"
         return value
     if isinstance(value, str):
         return _sanitize_text(value, max_chars=max_chars, extra_secrets=extra_secrets)
     if isinstance(value, PurePath):
-        return _sanitize_text(str(value), max_chars=max_chars, extra_secrets=extra_secrets)
+        return _sanitize_text(_safe_str(value), max_chars=max_chars, extra_secrets=extra_secrets)
     if depth >= _MAX_DETAIL_DEPTH:
         return _sanitize_text(_safe_str(value), max_chars=max_chars, extra_secrets=extra_secrets)
     if isinstance(value, Mapping):
@@ -243,32 +249,32 @@ class ActionLog:
 
     def record(
         self,
-        action: str,
+        action: str | None,
         *,
-        source: str = "ui",
-        target: str = "",
-        status: str = "ok",
+        source: str | None = "ui",
+        target: str | None = "",
+        status: str | None = "ok",
         duration_ms: int | None = None,
         detail: dict[str, Any] | str | None = None,
     ) -> dict[str, Any]:
         """记录一条操作日志并尽力落盘，写入失败时静默降级绝不抛异常。"""
         clean_source = _sanitize_text(
-            str(source).strip() or "ui",
+            _normalize_short_field(source, default="ui"),
             max_chars=_SHORT_FIELD_MAX_CHARS,
             extra_secrets=self._extra_secrets,
         )
         clean_action = _sanitize_text(
-            str(action).strip(),
+            _normalize_short_field(action),
             max_chars=_SHORT_FIELD_MAX_CHARS,
             extra_secrets=self._extra_secrets,
         )
         clean_target = _sanitize_text(
-            str(target).strip(),
+            _normalize_short_field(target),
             max_chars=_SHORT_FIELD_MAX_CHARS,
             extra_secrets=self._extra_secrets,
         )
         clean_status = _sanitize_text(
-            str(status).strip() or "ok",
+            _normalize_short_field(status, default="ok"),
             max_chars=_SHORT_FIELD_MAX_CHARS,
             extra_secrets=self._extra_secrets,
         )
@@ -314,20 +320,32 @@ class ActionLog:
 
     def record_frontend_error(
         self,
-        message: str,
+        message: str | None,
         *,
-        target: str = "",
+        target: str | None = "",
         detail: dict[str, Any] | str | None = None,
     ) -> dict[str, Any]:
         """便捷记录前端未捕获异常或界面错误事件。"""
+        msg_text = "" if message is None else _safe_str(message)
         merged_detail: dict[str, Any] | str | None
         if detail is None:
-            merged_detail = str(message)
+            merged_detail = msg_text
         elif isinstance(detail, Mapping):
-            merged_detail = {"message": str(message), **dict(detail)}
+            merged_detail = {"message": msg_text}
+            for k, v in detail.items():
+                if isinstance(k, str) and k == "message":
+                    if v is not None and (detail_msg := _safe_str(v)) and detail_msg != msg_text:
+                        fallback_key = _unique_dict_key(detail, "detail_message")
+                        fallback_key = _unique_dict_key(merged_detail, fallback_key)
+                        merged_detail[fallback_key] = v
+                    continue
+                merged_detail[k] = v
         else:
-            extra_text = str(detail)
-            merged_detail = f"{message}\n{extra_text}" if extra_text else str(message)
+            extra_text = _safe_str(detail)
+            if msg_text and extra_text:
+                merged_detail = f"{msg_text}\n{extra_text}"
+            else:
+                merged_detail = msg_text or extra_text
         return self.record(
             "frontend_error",
             source="frontend",
