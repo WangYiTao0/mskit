@@ -1,6 +1,7 @@
 """mskit.preflight 单元测试：路径可达/可写、超时防卡死、TCP 探针与聚合容错。"""
 from __future__ import annotations
 
+import os
 import socket
 import threading
 import time
@@ -168,3 +169,87 @@ def test_run_preflight_handles_non_preflight_item_return():
     assert report.items[0].name == "_bad_return"
     assert report.items[0].ok is False
     assert "格式异常" in report.items[0].message
+
+
+def _install_scandir_spy(monkeypatch) -> list[dict[str, int | bool]]:
+    def _forbid_listdir(_path):
+        raise AssertionError("目录可读性预检不应调用 os.listdir")
+
+    real_scandir = os.scandir
+    records: list[dict[str, int | bool]] = []
+
+    class _CountingScandir:
+        def __init__(self, path):
+            self._inner = real_scandir(path)
+            self.record: dict[str, int | bool] = {"next_calls": 0, "yielded": 0, "closed": False}
+            records.append(self.record)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            self.record["closed"] = True
+            return self._inner.__exit__(exc_type, exc_val, exc_tb)
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.record["next_calls"] = int(self.record["next_calls"]) + 1
+            entry = next(self._inner)
+            self.record["yielded"] = int(self.record["yielded"]) + 1
+            return entry
+
+    monkeypatch.setattr(os, "listdir", _forbid_listdir)
+    monkeypatch.setattr(os, "scandir", _CountingScandir)
+    return records
+
+
+def test_check_path_accessible_dir_uses_scandir_at_most_one_item(tmp_path: Path, monkeypatch):
+    non_empty_dir = tmp_path / "many_files"
+    non_empty_dir.mkdir()
+    for idx in range(5):
+        (non_empty_dir / f"file_{idx}.txt").write_text(str(idx), encoding="utf-8")
+
+    records = _install_scandir_spy(monkeypatch)
+
+    read_item = check_path_accessible(non_empty_dir, writable=False)
+    assert read_item.ok is True
+    assert "目录可正常访问" in read_item.message
+
+    write_item = check_path_accessible(non_empty_dir, writable=True)
+    assert write_item.ok is True
+    assert "目录可读可写" in write_item.message
+
+    assert records == [
+        {"next_calls": 1, "yielded": 1, "closed": True},
+        {"next_calls": 1, "yielded": 1, "closed": True},
+    ]
+
+
+def test_check_path_accessible_empty_dir_and_permission_denied(tmp_path: Path, monkeypatch):
+    empty_dir = tmp_path / "empty_dir"
+    empty_dir.mkdir()
+
+    records = _install_scandir_spy(monkeypatch)
+
+    empty_item = check_path_accessible(empty_dir, writable=False)
+    assert empty_item.ok is True
+    assert "目录可正常访问" in empty_item.message
+    assert records == [{"next_calls": 1, "yielded": 0, "closed": True}]
+
+    def _deny_scandir(_path):
+        raise PermissionError("Access is denied")
+
+    monkeypatch.setattr(os, "scandir", _deny_scandir)
+
+    denied_read = check_path_accessible(empty_dir, writable=False)
+    assert denied_read.ok is False
+    assert "没有读取权限" in denied_read.message
+    assert denied_read.hint != ""
+
+    denied_write = check_path_accessible(empty_dir, writable=True)
+    assert denied_write.ok is False
+    assert "没有写入权限" in denied_write.message
+    assert denied_write.hint != ""
