@@ -6,6 +6,7 @@ import errno
 import json
 import logging
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -315,3 +316,80 @@ def test_read_log_file_handles_utf8_bom(tmp_path: Path):
     assert entries[0]["level"] == "info"
     assert entries[0]["run"] == "导入任务"
     assert entries[0]["text"] == "已完成 5 条"
+
+
+def _full_scan_since(log: RunLog, seq: int | None) -> dict:
+    """参照原全量过滤实现的基准，用于校验 since() 语义完全等价。"""
+    threshold = int(seq or 0)
+    lines = [dict(line) for line in log._lines if line["seq"] > threshold]
+    runs = [
+        {k: v for k, v in run.items() if k != "rev"}
+        for run in log._runs.values()
+        if run["rev"] > threshold
+    ]
+    return {"lines": lines, "runs": runs, "last": log._seq}
+
+
+def test_since_boundary_and_equivalence_with_full_scan():
+    empty = RunLog(clock=FakeClock())
+    for seq in (-5, -1, 0, None, 1, 10):
+        assert empty.since(seq) == {"lines": [], "runs": [], "last": 0}
+
+    # 构造触发 max_lines 与 max_runs 淘汰、包含散行/正常结束/自动 stopped/运行中 run 的混合场景
+    log = RunLog(max_lines=6, max_runs=3, clock=FakeClock())
+    log.info("散行-0")
+    log.start_run("批次-1")
+    log.info("行-1")
+    log.end_run("ok", "完成-1")
+    log.start_run("批次-2")
+    log.warn("行-2")
+    # 不显式结束，直接开始下一个 run 触发自动 stopped
+    log.start_run("批次-3")
+    log.info("行-3a")
+    log.error("行-3b")
+    log.end_run("error", "失败-3")
+    log.start_run("批次-4")
+    log.info("行-4a")
+    log.info("行-4b")
+    log.info("行-4c")
+
+    last = log.since(0)["last"]
+    test_seqs = [-10, -1, 0, None, *range(1, last + 1), last + 1, last + 50]
+    for seq in test_seqs:
+        assert log.since(seq) == _full_scan_since(log, seq)
+
+    # 返回结果必须是独立拷贝，外部修改不得污染内部缓冲
+    snapshot = log.since(last - 2)
+    assert snapshot["lines"]
+    snapshot["lines"][0]["text"] = "被篡改"
+    assert log.since(last - 2)["lines"][0]["text"] != "被篡改"
+
+
+def test_since_full_load_empty_poll_performance():
+    fixed_now = dt.datetime(2026, 11, 18, 9, 0, 0)
+    log = RunLog(max_lines=5000, max_runs=500, clock=lambda: fixed_now)
+    for i in range(500):
+        log.start_run(f"run-{i}")
+        for j in range(10):
+            log.info(f"line-{i}-{j}")
+        log.end_run("ok", f"done-{i}")
+
+    last = log.since(0)["last"]
+    assert len(log._lines) == 5000
+    assert len(log._runs) == 500
+
+    # 2000 次空轮询应 O(1) 返回且耗时远低于 20ms
+    start = time.perf_counter()
+    for _ in range(2000):
+        delta = log.since(last)
+    elapsed_ms = (time.perf_counter() - start) * 1000
+
+    assert delta == {"lines": [], "runs": [], "last": last}
+    assert elapsed_ms < 20.0, f"2000 次空轮询耗时 {elapsed_ms:.2f}ms，超出 20ms 上限"
+
+    # 新增少量记录后，尾部逆序扫描应只返回新增项且与全量过滤一致
+    log.start_run("run-tail")
+    log.info("tail-line")
+    assert log.since(last) == _full_scan_since(log, last)
+    assert [line["text"] for line in log.since(last)["lines"]] == ["tail-line"]
+    assert [run["name"] for run in log.since(last)["runs"]] == ["run-tail"]
