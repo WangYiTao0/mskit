@@ -15,6 +15,8 @@
 """
 from __future__ import annotations
 
+import atexit
+import contextlib
 import errno
 import logging
 import sys
@@ -44,8 +46,21 @@ ERROR_ALREADY_EXISTS = 183
 # ShowWindow 的命令码（winuser.h）：把最小化的窗口还原。
 SW_RESTORE = 9
 
-# 拿到的锁挂在模块级列表上防止被 GC 回收，随进程消亡自动释放。
+# 拿到的锁挂在模块级列表上防止被 GC 回收，随进程退出通过 atexit 显式关闭释放。
 _held: list[object] = []
+
+
+def _release_held() -> None:
+    """进程退出时安全关闭仍持有的文件句柄，兼容 Windows 整数句柄与测试桩对象。"""
+    while _held:
+        handle = _held.pop()
+        close = getattr(handle, "close", None)
+        if callable(close):
+            with contextlib.suppress(Exception):
+                close()
+
+
+atexit.register(_release_held)
 
 # 注入缝形状：app_id -> 持有对象（拿到锁）或 None（已被占用）。
 AcquireLock = Callable[[str], object | None]
