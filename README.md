@@ -41,7 +41,7 @@ user_desktop = desktop_dir()
 
 ### 2. 跨平台单实例守卫（`mskit.single_instance`）
 
-Windows 用命名 mutex（`Local\msui-<app_id>`），POSIX 用 `flock` 锁文件，进程退出即自动释放，无残留死锁。空 `app_id` 会立刻报 `ValueError`；加锁本身遇权限等系统故障时朝「放行」降级。
+Windows 用命名 mutex（`Local\msui-<app_id>`），POSIX 用 `flock` 锁文件，进程退出即自动释放，无残留死锁。空或纯空白 `app_id`，以及包含路径分隔符（`/`、`\`）、空字符（`\x00`）或 `..` 的 `app_id` 会立刻报 `ValueError`（防路径穿越与非法系统锁名）；加锁本身遇权限等系统故障时朝「放行」降级。
 
 ```python
 import sys
@@ -94,7 +94,7 @@ removed = cleanup_old_action_logs(logs_dir(), retention_days=30)
 
 自动脱敏当前系统用户名、常见用户主目录路径及调用方指定的 `extra_secrets`，将环境摘要 `summary.json`、可读时间线 `timeline.txt`（合并操作日志与运行日志告警/失败条目，按时间正序最多保留最近 200 条）、最近 `max_days` 天的运行日志与操作日志（受 `max_bytes` 上限保护，优先保留最新内容）打成一个 zip 包。
 
-- 未传 `output_path` 时默认落到用户桌面（`<app_id>-diag-YYYYMMDD-HHMMSS.zip`，同秒重名自动加 `-2`、`-3` 防覆盖），桌面不可用或不可写时自动降级到 `data_dir() / "diag"`；
+- 未传 `output_path` 时优先读取环境变量 `MSKIT_DIAG_DIR`（常量 `DIAG_DIR_ENV`，空串或纯空白视作未设置，便于测试与 CI 隔离避免污染真实桌面）；未设置时默认落到用户桌面（`<app_id>-diag-YYYYMMDD-HHMMSS.zip`，同秒重名自动加 `-2`、`-3` 防覆盖），桌面不可用或不可写时自动降级到 `data_dir() / "diag"`；
 - 传入 `reveal=True` 可在导出后自动打开系统文件管理器并高亮选中该诊断包（无头、定时任务或 pytest 环境自动静默不弹窗）。
 
 ```python
@@ -115,7 +115,7 @@ print(result.to_dict())
 
 ### 6. 未捕获异常兜底（`mskit.crash`）
 
-接管 `sys.excepthook` 与 `threading.excepthook`（放行 `KeyboardInterrupt`），将未捕获异常自动记入 `RunLog` 并生成面向用户的中文人话提示 `CrashReport`，通过 `on_error` 通知界面或日志回调；回调自身出错也不会引发二次崩溃。
+接管 `sys.excepthook` 与 `threading.excepthook`（放行 `KeyboardInterrupt` 与 `SystemExit`），将未捕获异常自动记入 `RunLog` 并生成面向用户的中文人话提示 `CrashReport`，通过 `on_error` 通知界面或日志回调；异常对象自身格式化或回调出错也不会引发二次崩溃。
 
 ```python
 from mskit import CrashReport, RunLog, install_exception_hooks, logs_dir
@@ -132,7 +132,7 @@ hooks = install_exception_hooks(runlog, on_error=notify_user, app_name="我的�
 
 ### 7. 文件原子写、占用检测与一键打开（`mskit.files`）
 
-先写入目标同目录的唯一临时文件并执行 `flush()` + `os.fsync()`，正常完成后再 `os.replace` 原子替换目标；中途出错自动清理临时文件，遇到 Excel 等独占占用或 `PermissionError` 时自动转抛中文人话异常 `FileBusyError`。另提供 `is_file_locked()` 检测占用与 `open_path()` 跨平台打开文件或目录（无头、定时任务及 pytest 环境自动静默返回 `False`）。
+先写入目标同目录的唯一临时文件并执行 `flush()` + `os.fsync()`，正常完成后再 `os.replace` 原子替换目标；文本模式（`atomic_output()` / `atomic_write_text()`）默认使用 LF（`newline="\n"`）行尾以保证跨平台一致；中途出错自动清理临时文件，仅在临时文件创建或替换阶段遇到 Excel 等独占占用或 `PermissionError` 时自动转抛中文人话异常 `FileBusyError`（用户代码块自身抛出的 `PermissionError` 原样透传）。另提供 `is_file_locked()` 检测占用与 `open_path()` 跨平台打开文件或目录（无头、定时任务及 pytest 环境自动静默返回 `False`）。
 
 ```python
 from pathlib import Path
@@ -154,7 +154,7 @@ open_path(out)
 
 ### 8. 容错 JSON 配置存储（`mskit.config`）
 
-默认落盘在 `data_dir(fallback=app_fallback_dir, ensure=True) / filename`。`load()` 自动将现有配置与 `defaults` 递归深合并（缺键补默认值、不丢用户已有值）；若 JSON 损坏或顶层非字典，自动备份为 `<stem>.corrupt-<时间戳><suffix>` 并返回默认值；`save()`、`update()`、`reset()` 全部走原子写盘。
+默认落盘在 `data_dir(fallback=app_fallback_dir, ensure=True) / filename`。内置可重入锁（`RLock`）保障 `load()` / `save()` / `update()` / `reset()` 线程安全；`load()` 使用 `utf-8-sig` 读取（兼容带 UTF-8 BOM 的配置文件）并与 `defaults` 递归深合并（缺键补默认值、不丢用户已有值）；若 JSON 损坏或顶层非字典，自动备份为 `<stem>.corrupt-<时间戳><suffix>` 并返回默认值；`save()`、`update()`、`reset()` 全部走原子写盘。
 
 ```python
 from mskit import ConfigStore
@@ -170,7 +170,7 @@ cfg = store.reset()
 
 ### 9. 防卡死环境预检（`mskit.preflight`）
 
-`check_path_accessible()` 在守护线程中探测目录/文件可读或可写性，超过 `timeout_sec` 立即返回 `ok=False` 与中文提示（防止 Windows UNC 共享盘断网时卡死）；`check_tcp_reachable()` 进行短超时 TCP 连通性探针；`run_preflight()` 顺序汇总全部检查项，单项抛异常也安全兜底不崩溃。
+`check_path_accessible()` 在守护线程中探测目录/文件可读或可写性，超过 `timeout_sec` 立即返回 `ok=False` 与中文提示（防止 Windows UNC 共享盘断网时卡死）；`check_tcp_reachable()` 同样在守护线程中执行短超时 TCP 连通性探针（防止阻塞式 DNS 解析或建连卡死，并校验主机名与 1–65535 端口范围）；`run_preflight()` 顺序汇总全部检查项，单项抛异常或返回非法结果均安全兜底不崩溃。
 
 ```python
 from mskit import check_path_accessible, check_tcp_reachable, run_preflight
