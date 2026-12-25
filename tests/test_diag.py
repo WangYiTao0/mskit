@@ -993,3 +993,73 @@ def test_write_zip_atomic_cleanup_oserror_does_not_mask_original_error(
         export_diagnostic_zip(target, app_id="demo", app_version="1.0.0", log_dir=tmp_path)
 
     assert exc_info.value.__cause__ is replace_err
+
+
+def test_export_diagnostic_zip_preserves_first_warn_or_error_in_bom_run_log(tmp_path: Path):
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    run_log = log_dir / "2026-12-08.log"
+    content = (
+        "\ufeff2026-12-08 09:00:00 [告警] 同步任务\n"
+        "    首次告警带 BOM 不应漏采\n"
+        "2026-12-08 09:05:00 [失败] 导出任务\n"
+        "    写入超时\n"
+    )
+    run_log.write_bytes(content.encode("utf-8"))
+
+    out_zip = tmp_path / "bom_runlog.zip"
+    export_diagnostic_zip(out_zip, app_id="demo", app_version="1.0.0", log_dir=log_dir)
+
+    with zipfile.ZipFile(out_zip) as zf:
+        lines = [line for line in zf.read("timeline.txt").decode("utf-8").splitlines() if line]
+        assert len(lines) == 2
+        assert lines[0] == "2026-12-08 09:00:00 [日志][告警] 同步任务: 首次告警带 BOM 不应漏采"
+        assert lines[1] == "2026-12-08 09:05:00 [日志][失败] 导出任务: 写入超时"
+
+
+def test_single_oversized_line_omits_file_without_banner_only_stub_or_zeroing_budget(
+    tmp_path: Path,
+):
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    oversized = log_dir / "2026-12-08.log"
+    oversized.write_bytes(("A" * 500 + "\n").encode("utf-8"))
+
+    # 直接验证 _collect_redacted_files 既不写入仅含横幅的空文件，也不清零 remaining 输出预算
+    partially_truncated: list[str] = []
+    omitted_files: list[str] = []
+    read_errors: list[str] = []
+    included, truncated, remaining, remaining_read = diag_mod._collect_redacted_files(
+        [oversized],
+        arc_prefix="logs",
+        secrets_tuple=(),
+        remaining=200,
+        remaining_read_bytes=200,
+        partially_truncated=partially_truncated,
+        omitted_files=omitted_files,
+        read_errors=read_errors,
+    )
+    assert included == []
+    assert truncated is True
+    assert remaining == 200
+    assert remaining_read == 0
+    assert partially_truncated == []
+    assert omitted_files == ["logs/2026-12-08.log"]
+    assert read_errors == []
+
+    # 端到端验证导出诊断包不包含空横幅文件，且正确记入 omitted_files
+    out_zip = tmp_path / "oversized_single_line.zip"
+    result = export_diagnostic_zip(
+        out_zip,
+        app_id="demo",
+        app_version="1.0.0",
+        log_dir=log_dir,
+        max_bytes=200,
+    )
+    assert result.truncated is True
+    assert result.log_files == []
+    with zipfile.ZipFile(out_zip) as zf:
+        assert "logs/2026-12-08.log" not in zf.namelist()
+        summary = json.loads(zf.read("summary.json").decode("utf-8"))
+        assert summary["partially_truncated_files"] == []
+        assert summary["omitted_files"] == ["logs/2026-12-08.log"]
