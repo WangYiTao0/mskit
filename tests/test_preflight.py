@@ -300,6 +300,9 @@ def test_check_tcp_reachable_handles_none_overflow_and_keeps_str_and_int_float_p
         str_item = check_tcp_reachable("127.0.0.1", str(port), name="字符串端口", timeout_sec=1.0)  # type: ignore[arg-type]
         assert str_item.ok is True
         assert str_item.name == "字符串端口"
+        # Windows 上只容纳一条待接连接，先接收第一条，再验证第二种端口。
+        server.settimeout(1.0)
+        server.accept()[0].close()
 
         float_item = check_tcp_reachable("127.0.0.1", float(port), name="整数浮点端口", timeout_sec=1.0)  # type: ignore[arg-type]
         assert float_item.ok is True
