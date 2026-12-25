@@ -167,23 +167,31 @@ def test_desktop_dir_windows_falls_back_when_dll_load_or_symbol_fails(monkeypatc
     import ctypes
     from types import SimpleNamespace
 
-    class _Shell32LoadError:
+    class _Shell32Error:
+        def __init__(self, exc_type: type[Exception]):
+            self._exc_type = exc_type
+
         @property
         def shell32(self):
-            raise OSError("shell32.dll load failed")
+            raise self._exc_type("shell32.dll load failed")
 
         ole32 = SimpleNamespace(CoTaskMemFree=lambda ptr: None)
 
-    class _Ole32LoadError:
+    class _Ole32Error:
+        def __init__(self, exc_type: type[Exception]):
+            self._exc_type = exc_type
+
         shell32 = SimpleNamespace(SHGetKnownFolderPath=lambda *args: -1)
 
         @property
         def ole32(self):
-            raise OSError("ole32.dll load failed")
+            raise self._exc_type("ole32.dll load failed")
 
     broken_windlls = [
-        _Shell32LoadError(),
-        _Ole32LoadError(),
+        _Shell32Error(OSError),
+        _Shell32Error(AttributeError),
+        _Ole32Error(OSError),
+        _Ole32Error(AttributeError),
         SimpleNamespace(shell32=SimpleNamespace(), ole32=SimpleNamespace(CoTaskMemFree=lambda ptr: None)),
         SimpleNamespace(shell32=SimpleNamespace(SHGetKnownFolderPath=lambda *args: -1), ole32=SimpleNamespace()),
     ]

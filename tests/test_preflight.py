@@ -278,3 +278,46 @@ def test_check_path_accessible_empty_dir_and_permission_denied(tmp_path: Path, m
     assert denied_write.ok is False
     assert "没有写入权限" in denied_write.message
     assert denied_write.hint != ""
+
+
+def test_check_tcp_reachable_handles_none_overflow_and_keeps_str_and_int_float_ports():
+    class _OverflowPort:
+        def __int__(self) -> int:
+            raise OverflowError("port overflow")
+
+    for bad_port in (None, _OverflowPort()):
+        item = check_tcp_reachable("127.0.0.1", bad_port, name="内网库")  # type: ignore[arg-type]
+        assert item.ok is False
+        assert item.name == "内网库"
+        assert "端口号无效" in item.message
+        assert item.hint != ""
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+
+        str_item = check_tcp_reachable("127.0.0.1", str(port), name="字符串端口", timeout_sec=1.0)  # type: ignore[arg-type]
+        assert str_item.ok is True
+        assert str_item.name == "字符串端口"
+
+        float_item = check_tcp_reachable("127.0.0.1", float(port), name="整数浮点端口", timeout_sec=1.0)  # type: ignore[arg-type]
+        assert float_item.ok is True
+        assert float_item.name == "整数浮点端口"
+
+
+def test_check_path_accessible_handles_broken_pathlike_objects():
+    class _BytesPathLike:
+        def __fspath__(self) -> bytes:
+            return b"/tmp/demo"
+
+    class _ValueErrorPathLike:
+        def __fspath__(self) -> str:
+            raise ValueError("bad path")
+
+    for bad_path in (_BytesPathLike(), _ValueErrorPathLike()):
+        item = check_path_accessible(bad_path, name="配置目录")  # type: ignore[arg-type]
+        assert item.ok is False
+        assert item.name == "配置目录"
+        assert "路径格式无效" in item.message
+        assert item.hint != ""
