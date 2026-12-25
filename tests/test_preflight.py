@@ -119,6 +119,25 @@ def test_check_path_accessible_rejects_blank_string_instead_of_probing_cwd():
         assert item.hint != ""
 
 
+def test_check_path_accessible_rejects_none_and_non_path_inputs():
+    none_item = check_path_accessible(None, name="导出目录")  # type: ignore[arg-type]
+    assert none_item.ok is False
+    assert none_item.name == "导出目录"
+    assert "未配置" in none_item.message
+    assert none_item.hint != ""
+
+    none_default_name = check_path_accessible(None)  # type: ignore[arg-type]
+    assert none_default_name.ok is False
+    assert none_default_name.name == "(空路径)"
+
+    for bad in (123, ["a"], {"p": 1}, object()):
+        item = check_path_accessible(bad, name="共享盘")  # type: ignore[arg-type]
+        assert item.ok is False
+        assert item.name == "共享盘"
+        assert "路径格式无效" in item.message
+        assert item.hint != ""
+
+
 def test_check_tcp_reachable_validates_host_and_port_without_crashing():
     blank_host = check_tcp_reachable("   ", 5432, name="内网库")
     assert blank_host.ok is False
@@ -131,6 +150,12 @@ def test_check_tcp_reachable_validates_host_and_port_without_crashing():
     bad_port_bool = check_tcp_reachable("127.0.0.1", True, name="内网库")  # type: ignore[arg-type]
     assert bad_port_bool.ok is False
     assert "端口号无效" in bad_port_bool.message
+
+    for bad_float in (float("inf"), float("-inf"), float("nan"), 5432.5, 0.1, -1.5):
+        item = check_tcp_reachable("127.0.0.1", bad_float, name="内网库")  # type: ignore[arg-type]
+        assert item.ok is False
+        assert "端口号无效" in item.message
+        assert item.hint != ""
 
     for out_of_range in (0, -1, 65536):
         item = check_tcp_reachable("127.0.0.1", out_of_range, name="内网库")

@@ -162,7 +162,7 @@ def check_path_accessible(
 
     适用于 Windows UNC 共享盘等可能阻塞数十秒的路径检查，避免界面假死。
     """
-    if isinstance(path, str) and not path.strip():
+    if path is None or (isinstance(path, str) and not path.strip()):
         return PreflightItem(
             name=name or "(空路径)",
             ok=False,
@@ -171,7 +171,16 @@ def check_path_accessible(
             elapsed_ms=0,
         )
 
-    target = Path(path.strip()) if isinstance(path, str) else Path(path)
+    try:
+        target = Path(path.strip()) if isinstance(path, str) else Path(path)
+    except (TypeError, ValueError):
+        return PreflightItem(
+            name=name or "(无效路径)",
+            ok=False,
+            message=f"路径格式无效：{path!r}",
+            hint="请确认配置中的路径为有效的目录或文件路径字符串后重试。",
+            elapsed_ms=0,
+        )
     label = name or str(target)
     effective_timeout = _normalize_timeout(timeout_sec)
     result_box: list[tuple[bool, str, str]] = []
@@ -232,7 +241,9 @@ def check_tcp_reachable(
             elapsed_ms=0,
         )
 
-    if isinstance(port, bool):
+    if isinstance(port, bool) or (
+        isinstance(port, float) and (not math.isfinite(port) or not port.is_integer())
+    ):
         return PreflightItem(
             name=label,
             ok=False,
@@ -242,7 +253,7 @@ def check_tcp_reachable(
         )
     try:
         port_int = int(port)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return PreflightItem(
             name=label,
             ok=False,
