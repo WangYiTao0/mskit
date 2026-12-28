@@ -14,7 +14,7 @@
 在小程序的 `requirements.txt` 中钉死版本 wheel URL（无需凭据）：
 
 ```text
-mskit @ https://github.com/WangYiTao0/mskit/releases/download/v0.3.0/mskit-0.3.0-py3-none-any.whl
+mskit @ https://github.com/WangYiTao0/mskit/releases/download/v0.3.1/mskit-0.3.1-py3-none-any.whl
 ```
 
 本地开发：

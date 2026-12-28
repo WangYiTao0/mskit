@@ -2,20 +2,27 @@
 
 本文件记录 `mskit` 各版本的用户可见改动。
 
-## [Unreleased]
+## [0.3.1] - 2026-12-28
 
 ### 新增能力
 
 - **诊断包默认落点支持环境变量覆写（`mskit.diag`）**：新增 `DIAG_DIR_ENV`（`MSKIT_DIAG_DIR`），设置非空路径时 `default_diagnostic_zip_path()` 与 `export_diagnostic_zip()` 优先写入该目录（空串或纯空白视作未设置），便于测试、CI 或自定义目录隔离而不污染真实桌面。
 
+### 性能优化
+
+- **运行日志增量轮询提速（`mskit.runlog`）**：优化 `RunLog.since()` 增量拉取策略，没有新增日志时直接 O(1) 返回空列表，有新日志时从尾部逆序扫描，避免高频轮询反复遍历全量历史日志。
+- **大目录与共享盘预检防卡顿（`mskit.preflight`）**：目录可读性探测改用 `os.scandir()` 替代 `os.listdir()`，只探测首项可读性而不再把大目录或网络共享盘的文件清单全部读入内存。
+
 ### 修复与加固
 
-- **单实例防路径穿越校验（`mskit.single_instance`）**：`app_id` 新增非法字符校验，拒绝包含 `/`、`\`、空字符（`\x00`）或 `..` 的输入并立刻抛出 `ValueError`。
+- **单实例防路径穿越与句柄清理（`mskit.single_instance`）**：`app_id` 新增非法字符校验，拒绝包含 `/`、`\`、空字符（`\x00`）或 `..` 的输入并立刻抛出 `ValueError`；修复 POSIX 平台锁文件句柄未及时释放导致的 `ResourceWarning`。
+- **桌面目录查询容错兜底（`mskit.paths`）**：修复 Windows 下 `desktop_dir()` 在系统 DLL 加载或调用失败时未兜底导致崩溃的问题，异常时安全返回 `None`。
 - **未捕获异常兜底加固（`mskit.crash`）**：同步明确放行 `KeyboardInterrupt` 与 `SystemExit`；当异常对象自身 `__str__` 报错时安全降级为 `<异常类名>`，避免兜底钩子引发二次崩溃。
 - **原子写默认 LF 行尾与异常边界修正（`mskit.files`）**：`atomic_output()` 与 `atomic_write_text()` 新增 `newline` 参数并默认使用 LF（`"\n"`）保证跨平台行尾一致；仅在临时文件创建或 `os.replace` 替换阶段遇独占占用或 `PermissionError` 时转抛 `FileBusyError`，用户代码块自身抛出的 `PermissionError` 原样透传。
 - **配置存储线程安全与 BOM 兼容（`mskit.config`、`mskit.runlog`、`mskit.actionlog`）**：`ConfigStore` 内置 `RLock` 保障 `load()` / `save()` / `update()` / `reset()` 并发安全，读取改用 `utf-8-sig` 兼容带 UTF-8 BOM 的配置文件；`read_log_file()` 与 `read_action_log_file()` 亦同步兼容 UTF-8 BOM。
-- **环境预检防 DNS 卡死与输入兜底（`mskit.preflight`）**：`check_tcp_reachable()` 改为在守护线程内执行探测以防止阻塞式 DNS 解析卡死，补充空主机名、端口范围（1–65535）及非有限超时值校验；`check_path_accessible()` 拒绝空路径，`run_preflight()` 对非 `PreflightItem` 返回值安全兜底。
-- **诊断脱敏与归档写入加固（`mskit.diag`、`mskit.actionlog`）**：强化脱敏递归对数字敏感词、`NaN`/`Infinity`、循环引用及深层嵌套的处理，`summary.json` 禁用非标准 NaN 序列化，zip 原子写补充 `fsync()`；操作日志与诊断脱敏对异常对象 `__str__` 报错做容错降级。
+- **环境预检防 DNS 卡死与异常输入兜底（`mskit.preflight`）**：`check_tcp_reachable()` 改为在守护线程内执行探测以防止阻塞式 DNS 解析卡死，补充空主机名、端口范围（1–65535）、非整数/小数/`inf`/`nan` 端口及非有限超时值校验；`check_path_accessible()` 安全拒绝空路径而不崩溃，`run_preflight()` 对非 `PreflightItem` 返回值安全兜底。
+- **操作日志空字段与前端报错消息修复（`mskit.actionlog`）**：修复可选空字段被误写入字面量 `"None"` 的问题；修复 `record_frontend_error()` 中实际报错消息可能被 `detail` 里同名键覆盖的问题；对异常对象 `__str__` 报错做容错降级。
+- **诊断包脱敏、时间线与归档写入加固（`mskit.diag`）**：修复带 UTF-8 BOM 的运行日志生成时间线时丢失首行、单行超限截断后产生空占位及日志文件名日期校验问题；强化脱敏递归对数字敏感词、`NaN`/`Infinity`、循环引用及深层嵌套的处理，`summary.json` 禁用非标准 NaN 序列化，zip 原子写补充 `fsync()`。
 
 ## [0.3.0] - 2026-12-11
 
